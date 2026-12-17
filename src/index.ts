@@ -3,7 +3,7 @@
 import { loadConfig, xOAuthConfigured } from "./config.js";
 import { createHttpServer } from "./http.js";
 import { Mesh } from "./mesh.js";
-import { createStore, SqliteStore } from "./store.js";
+import { createStore, PostgresStore, SqliteStore } from "./store.js";
 
 const cfg = loadConfig();
 const mesh = new Mesh(createStore(), cfg);
@@ -32,8 +32,12 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
         } catch {
           /* ignore */
         }
+        process.exit(0);
+      } else if (mesh.store instanceof PostgresStore) {
+        void mesh.store.close().catch(() => {}).finally(() => process.exit(0));
+      } else {
+        process.exit(0);
       }
-      process.exit(0);
     });
     setTimeout(() => process.exit(0), 3000).unref();
   });
