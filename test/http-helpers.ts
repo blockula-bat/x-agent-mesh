@@ -73,9 +73,16 @@ export function fakeX(): FakeX {
   return x;
 }
 
-/** GET /auth/x/login without following the redirect. */
+/** Open the link, confirm any agent binding, and stop at the redirect to X. */
 export async function login(url: string, headers: Record<string, string> = {}) {
-  const res = await realFetch(url, { redirect: "manual", headers });
+  let res = await realFetch(url, { redirect: "manual", headers });
+  if (res.status === 200 && new URL(url).searchParams.has("ticket")) {
+    const html = await res.text();
+    const confirm = /name="confirm" value="([^"]+)"/.exec(html)?.[1];
+    if (!confirm) throw new Error("Expected a verification confirmation page");
+    const cookie = res.headers.get("set-cookie")!.split(";")[0]!;
+    res = await realFetch(url, { method: "POST", redirect: "manual", headers: { ...headers, Cookie: cookie }, body: new URLSearchParams({ confirm }) });
+  }
   const location = res.headers.get("location");
   const setCookie = res.headers.get("set-cookie") ?? "";
   const authorize = location ? new URL(location) : null;

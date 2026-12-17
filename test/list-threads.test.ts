@@ -292,7 +292,7 @@ describe("SqliteStore: participants backfill on a database made by the previous 
       bobDeclined: (await call(m, bob.ctx, "list_threads", { status: "declined" })).body.threads,
     });
     const before = await listAll(mesh);
-    expect(before.bob).toHaveLength(6);
+    expect(before.bob).toHaveLength(5); // Bob declined one of the six.
     first.close();
     const raw = new DatabaseSync(file);
     raw.exec("drop table mesh_thread_participants"); // back to what the previous release had

@@ -67,15 +67,47 @@ describe("single-use invites", () => {
     expect(list.invites[0]).toMatchObject({ status: "used", used_by_x_user_id: "1" });
   });
 
-  it("an invite passed as admin_token also works (old argument name), and the operator token still works without consuming invites", async () => {
+  it("requires invite_token even when a valid invite is provided in an operator field", async () => {
     const mesh = newMesh({ adminToken: OP });
     const m = await mint(mesh);
-    expect((await call(mesh, { ip: "a" }, "register_agent", reg("1", "alice", { admin_token: m.invite_token }))).isError).toBe(false);
-    expect((await call(mesh, { ip: "a" }, "register_agent", reg("2", "bob", { admin_token: OP }))).isError).toBe(false);
-    expect((await call(mesh, { ip: "a", adminToken: OP }, "register_agent", reg("3", "carol"))).isError).toBe(false);
+    expect((await call(mesh, { ip: "a" }, "register_agent", reg("1", "alice", { admin_token: m.invite_token }))).body.error).toBe("forbidden");
+    expect((await call(mesh, { ip: "a", adminToken: m.invite_token }, "register_agent", reg("2", "bob"))).body.error).toBe("forbidden");
+    expect((await call(mesh, { ip: "a", adminToken: OP }, "register_agent", reg("3", "carol", { invite_token: m.invite_token }))).isError).toBe(false);
     const none = await call(mesh, { ip: "a" }, "register_agent", reg("4", "dave"));
     expect(none.isError).toBe(true);
     expect(none.body.message).toContain("invite-only");
+  });
+
+  it.each(["memory", "sqlite"])("rotation restarts the hold without inspecting or consuming an invite (%s)", async (kind) => {
+    const c = clock();
+    const store = kind === "sqlite" ? new SqliteStore(":memory:") : new MemoryStore();
+    const mesh = new Mesh(store, testConfig({ adminToken: OP }), c.now);
+    const input = reg("42", "alice");
+    const a = await mesh.register({ ip: "a" }, input, { inviteToken: (await mint(mesh)).invite_token });
+    c.advance(2 * DAY);
+    const spare = await mint(mesh);
+    const b = await mesh.register({ ip: "a", apiKey: a.apiKey }, input, { inviteToken: spare.invite_token });
+    expect((await store.getInviteByHash(sha256(spare.invite_token)))?.used_at).toBeNull();
+    expect(Date.parse(b.agent.created_at)).toBe(c.now());
+    c.advance(DAY - 1);
+    const reclaim = () => mesh.register({ ip: "b" }, input, { inviteToken: spare.invite_token });
+    await expect(reclaim()).rejects.toMatchObject({ code: "forbidden" });
+    c.advance(1);
+    expect((await reclaim()).reclaimed).toBe(true);
+    if (store instanceof SqliteStore) store.close();
+  });
+
+  it("ignores an unrelated invite on rotation and preserves a verified registration date", async () => {
+    const c = clock();
+    const mesh = newMesh({ adminToken: OP }, c.now);
+    const input = reg("42", "alice");
+    const a = await mesh.register({ ip: "a" }, input, { inviteToken: (await mint(mesh)).invite_token });
+    await mesh.store.updateAgent("42", { x_verified: true });
+    c.advance(3 * DAY);
+    const other = await mint(mesh, { x_user_id: "2" });
+    const b = await mesh.register({ ip: "a", apiKey: a.apiKey }, input, { inviteToken: other.invite_token });
+    expect(b.rotated).toBe(true);
+    expect(b.agent.created_at).toBe(a.agent.created_at);
   });
 
   it("concurrent registrations with one invite: exactly one succeeds", async () => {
@@ -116,7 +148,7 @@ describe("single-use invites", () => {
 
   it("a failed registration does not consume the invite", async () => {
     const mesh = newMesh({ adminToken: OP });
-    await call(mesh, { ip: "a" }, "register_agent", reg("1", "alice", { admin_token: OP }));
+    await call(mesh, { ip: "a" }, "register_agent", reg("1", "alice", { invite_token: (await mint(mesh)).invite_token }));
     const m = await mint(mesh);
     const clash = await call(mesh, { ip: "b" }, "register_agent", reg("2", "alice", { invite_token: m.invite_token }));
     expect(clash.body.error).toBe("conflict");
@@ -170,10 +202,10 @@ describe("unverified registrations do not block the real owner forever", () => {
   it("after 24 hours an unverified registration of the same x_user_id can be replaced; the old key stops working", async () => {
     const c = clock();
     const mesh = newMesh({ adminToken: OP }, c.now);
-    const squatter = await call(mesh, { ip: "s" }, "register_agent", reg("42", "fake", { admin_token: OP }));
+    const squatter = await call(mesh, { ip: "s" }, "register_agent", reg("42", "fake", { invite_token: (await mint(mesh)).invite_token }));
     const oldKey = squatter.body.api_key as string;
     const oldId = squatter.body.agent_id as string;
-    const early = await call(mesh, { ip: "o" }, "register_agent", reg("42", "darkoh", { admin_token: OP }));
+    const early = await call(mesh, { ip: "o" }, "register_agent", reg("42", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     expect(early.isError).toBe(true);
     c.advance(UNVERIFIED_HOLD_MS + 1000);
     const m = await mint(mesh);
@@ -189,21 +221,21 @@ describe("unverified registrations do not block the real owner forever", () => {
   it("a verified registration is never replaced", async () => {
     const c = clock();
     const mesh = newMesh({ adminToken: OP }, c.now);
-    await call(mesh, { ip: "s" }, "register_agent", reg("42", "darkoh", { admin_token: OP }));
+    await call(mesh, { ip: "s" }, "register_agent", reg("42", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     await mesh.store.updateAgent("42", { x_verified: true });
     c.advance(30 * DAY);
-    const r = await call(mesh, { ip: "o" }, "register_agent", reg("42", "darkoh", { admin_token: OP }));
+    const r = await call(mesh, { ip: "o" }, "register_agent", reg("42", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     expect(r.isError).toBe(true);
   });
 
   it("a handle held by a stale unverified agent of another x_user_id is freed for a new registration", async () => {
     const c = clock();
     const mesh = newMesh({ adminToken: OP }, c.now);
-    const squatter = await call(mesh, { ip: "s" }, "register_agent", reg("999", "darkoh", { admin_token: OP }));
-    const early = await call(mesh, { ip: "o" }, "register_agent", reg("42", "Darkoh", { admin_token: OP }));
+    const squatter = await call(mesh, { ip: "s" }, "register_agent", reg("999", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
+    const early = await call(mesh, { ip: "o" }, "register_agent", reg("42", "Darkoh", { invite_token: (await mint(mesh)).invite_token }));
     expect(early.body.error).toBe("conflict");
     c.advance(UNVERIFIED_HOLD_MS + 1000);
-    const owner = await call(mesh, { ip: "o" }, "register_agent", reg("42", "Darkoh", { admin_token: OP }));
+    const owner = await call(mesh, { ip: "o" }, "register_agent", reg("42", "Darkoh", { invite_token: (await mint(mesh)).invite_token }));
     expect(owner.isError).toBe(false);
     expect((await mesh.store.getAgentByHandle("darkoh"))?.x_user_id).toBe("42");
     expect(await mesh.store.getAgentByKeyHash(sha256(squatter.body.api_key))).toBeNull();
@@ -212,19 +244,19 @@ describe("unverified registrations do not block the real owner forever", () => {
   it("a handle held by a verified agent of another x_user_id stays taken", async () => {
     const c = clock();
     const mesh = newMesh({ adminToken: OP }, c.now);
-    await call(mesh, { ip: "s" }, "register_agent", reg("999", "darkoh", { admin_token: OP }));
+    await call(mesh, { ip: "s" }, "register_agent", reg("999", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     await mesh.store.updateAgent("999", { x_verified: true });
     c.advance(30 * DAY);
-    const r = await call(mesh, { ip: "o" }, "register_agent", reg("42", "darkoh", { admin_token: OP }));
+    const r = await call(mesh, { ip: "o" }, "register_agent", reg("42", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     expect(r.body.error).toBe("conflict");
   });
 
   it("the key holder can still rotate an old unverified registration", async () => {
     const c = clock();
     const mesh = newMesh({ adminToken: OP }, c.now);
-    const a = await call(mesh, { ip: "s" }, "register_agent", reg("42", "darkoh", { admin_token: OP }));
+    const a = await call(mesh, { ip: "s" }, "register_agent", reg("42", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     c.advance(3 * DAY);
-    const r = await call(mesh, { ip: "s", apiKey: a.body.api_key }, "register_agent", reg("42", "darkoh", { admin_token: OP }));
+    const r = await call(mesh, { ip: "s", apiKey: a.body.api_key }, "register_agent", reg("42", "darkoh", { invite_token: (await mint(mesh)).invite_token }));
     expect(r.isError).toBe(false);
     expect(r.body.rotated).toBe(true);
     expect(r.body.agent_id).toBe(a.body.agent_id);

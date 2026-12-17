@@ -7,7 +7,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { agentCardFor, handleA2A, meshAgentCard, RPC } from "./a2a.js";
 import { LIMITS, normalizeOrigin, xOAuthConfigured } from "./config.js";
 import { buildMcpServer, VERSION } from "./mcp.js";
-import { MeshError, type CallContext, type Mesh } from "./mesh.js";
+import { MeshError, UUID, type CallContext, type Mesh } from "./mesh.js";
+import { StoreError } from "./store.js";
 import { RateLimiter } from "./ratelimit.js";
 
 /** The whole request (headers and body) must arrive within this long: bodies are at most 1 MB. */
@@ -105,13 +106,14 @@ export function ipKey(raw: string | undefined): string | null {
  */
 function clientIp(mesh: Mesh, req: IncomingMessage): string {
   let ip = ipKey(req.socket.remoteAddress) ?? "unknown";
+  if (mesh.cfg.trustProxy === "fly") {
+    const fly = req.headers["fly-client-ip"];
+    return (typeof fly === "string" && ipKey(fly)) || ip;
+  }
   if (mesh.cfg.trustProxy) {
     // The last hop is the one our own proxy appended; earlier ones are the client's claim.
     const xff = String(req.headers["x-forwarded-for"] ?? "").split(",");
     ip = ipKey(xff[xff.length - 1]) ?? ip;
-    // On Fly, the proxy sets Fly-Client-IP itself to the address it accepted the connection from.
-    const fly = req.headers["fly-client-ip"];
-    if (mesh.cfg.trustProxy === "fly" && typeof fly === "string") ip = ipKey(fly) ?? ip;
   }
   return ip;
 }
@@ -151,6 +153,9 @@ async function handleMcp(mesh: Mesh, ctx: CallContext, req: IncomingMessage, res
     // Stateless mode: no sessions, so no GET stream to open and no DELETE to end one.
     return json(res, 405, { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Method not allowed: this MCP endpoint is stateless, use POST." } }, { Allow: "POST" });
   }
+  if (req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    return json(res, 415, rpcError(RPC.invalidRequest, "Unsupported media type: send application/json"), { Connection: "close" });
+  }
   let body: unknown;
   try {
     body = JSON.parse(await readBody(req, LIMITS.bodyBytes));
@@ -175,44 +180,63 @@ const ADMIN_STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403
 /** Failed operator logins per address: slows guessing MESH_ADMIN_TOKEN through the admin routes. */
 const adminFailures = new WeakMap<Mesh, RateLimiter>();
 
-/**
- * Operator-only invite management, authenticated with MESH_ADMIN_TOKEN in the X-Mesh-Admin-Token
- * header (or "Authorization: Bearer <MESH_ADMIN_TOKEN>"):
- *   POST /admin/invites              mint ({ x_user_id?, x_handle?, note?, expires_in_days? })
- *   GET  /admin/invites              list
- *   POST /admin/invites/<id>/revoke  revoke an unused invite
- */
-async function handleAdminInvites(mesh: Mesh, req: IncomingMessage, res: ServerResponse, path: string, ctx: CallContext, ip: string) {
+function pageNumber(query: URLSearchParams, key: string, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) {
+  const value = query.get(key);
+  if (value === null) return fallback;
+  const n = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < min || n > max) throw new MeshError("invalid", "Invalid " + key + ".");
+  return n;
+}
+
+async function adminBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = await readBody(req, 16_384);
+  if (!raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // Never echo a malformed body.
+  }
+  throw new MeshError("invalid", "Send a JSON object body, or no body.");
+}
+
+async function handleAdmin(mesh: Mesh, req: IncomingMessage, res: ServerResponse, path: string, ctx: CallContext, query: URLSearchParams) {
+  const ip = ctx.ip;
   let fails = adminFailures.get(mesh);
   if (!fails) adminFailures.set(mesh, (fails = new RateLimiter({ capacity: 10, refillPerSec: 10 / 3600 }, mesh.now)));
   const wait = fails.peek(ip);
   if (wait > 0) return json(res, 429, { error: "rate_limited", message: "Too many failed operator logins from this address.", retry_after_seconds: wait }, { "Retry-After": String(wait) });
   if (!originAllowed(mesh.cfg.allowedOrigins, req.headers.origin)) return json(res, 403, { error: "forbidden", message: "Origin not allowed" });
-  const adminCtx: CallContext = { ...ctx, adminToken: ctx.adminToken ?? ctx.apiKey };
+  // Bearer compatibility is limited to the original invite endpoints.
+  const invites = path === "/admin/invites" || path.startsWith("/admin/invites/");
+  const adminCtx = invites ? { ...ctx, adminToken: ctx.adminToken ?? ctx.apiKey } : ctx;
   try {
+    mesh.requireOperator(adminCtx);
+    if (req.method === "GET" && (path === "/admin/agents" || path === "/admin/audit")) {
+      const limit = pageNumber(query, "limit", 50, 1, 100);
+      if (path === "/admin/agents") return json(res, 200, await mesh.listAgents(ctx, limit, pageNumber(query, "offset", 0, 0, 2_147_483_647)));
+      return json(res, 200, await mesh.listAudit(ctx, limit, query.has("before") ? pageNumber(query, "before", 0, 1) : undefined));
+    }
+    const agent = /^\/admin\/agents\/([^/]+)\/(ban|revoke-key|rotate-key|quota|unlink-x)$/.exec(path);
+    if (agent && req.method === "POST") {
+      const id = agent[1]!;
+      if (!UUID.test(id) && !/^\d{1,20}$/.test(id)) throw new MeshError("invalid", "Invalid agent id.");
+      return json(res, 200, await mesh.manageAgent(ctx, id, agent[2]!, await adminBody(req)));
+    }
     if (path === "/admin/invites" && req.method === "POST") {
-      let input: Record<string, unknown> = {};
-      const raw = await readBody(req, 16_384);
-      if (raw.trim() !== "") {
-        try {
-          const parsed = JSON.parse(raw);
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-          input = parsed as Record<string, unknown>;
-        } catch {
-          return json(res, 400, { error: "invalid", message: "Send a JSON object body, or no body." });
-        }
-      }
+      const input = await adminBody(req);
       for (const k of ["x_user_id", "x_handle", "note"]) if (input[k] !== undefined && typeof input[k] !== "string") return json(res, 400, { error: "invalid", message: k + " must be a string." });
       if (input.expires_in_days !== undefined && typeof input.expires_in_days !== "number") return json(res, 400, { error: "invalid", message: "expires_in_days must be a number." });
       return json(res, 201, await mesh.mintInvite(adminCtx, input as { x_user_id?: string; x_handle?: string; note?: string; expires_in_days?: number }));
     }
     if (path === "/admin/invites" && req.method === "GET") return json(res, 200, await mesh.listInvites(adminCtx));
     const revoke = /^\/admin\/invites\/([^/]+)\/revoke$/.exec(path);
-    if (revoke && req.method === "POST") return json(res, 200, await mesh.revokeInvite(adminCtx, decodeURIComponent(revoke[1] ?? "")));
+    if (revoke && req.method === "POST") return json(res, 200, await mesh.revokeInvite(adminCtx, revoke[1] ?? ""));
     return json(res, path === "/admin/invites" ? 405 : 404, { error: path === "/admin/invites" ? "method_not_allowed" : "not_found" });
   } catch (e) {
     if (e instanceof BodyTooLarge) return json(res, 413, { error: "invalid", message: "Request body too large" }, { Connection: "close" });
     if (e instanceof ClientGone) throw e;
+    if (e instanceof StoreError && e.code === "stale_agent") return json(res, 409, { error: "conflict", message: "Agent changed. Retry the action." });
     if (e instanceof MeshError) {
       if (e.code === "unauthorized") fails.take(ip);
       return json(res, ADMIN_STATUS[e.code] ?? 400, { error: e.code, message: e.message });
@@ -226,6 +250,7 @@ export function createHttpServer(mesh: Mesh): Server {
   const limiter = new RateLimiter(mesh.cfg.httpRate, mesh.now);
   /** Agent-card lookups by handle, per client address. */
   const cardLimiter = new RateLimiter(mesh.cfg.cardRate, mesh.now);
+  const healthLimiter = new RateLimiter({ capacity: 30, refillPerSec: 1 }, mesh.now);
   const hsts = mesh.cfg.publicUrl.startsWith("https://");
 
   const server = createServer((req, res) => {
@@ -239,11 +264,13 @@ export function createHttpServer(mesh: Mesh): Server {
           return json(res, 400, { error: "bad_request", message: "Malformed request URL." }, { Connection: "close" });
         }
         const path = url.pathname.replace(/\/+$/, "") || "/";
+        const ip = clientIp(mesh, req);
         if (path === "/healthz" && req.method === "GET") {
+          const wait = healthLimiter.take(ip);
+          if (wait > 0) return json(res, 429, { error: "rate_limited", retry_after_seconds: wait }, { "Retry-After": String(wait) });
           return json(res, 200, { ok: true, name: "x-agent-mesh", version: VERSION, store: mesh.store.kind, require_verified: mesh.cfg.requireVerified, registration: mesh.cfg.adminToken ? "invite_only" : "open", x_oauth: xOAuthConfigured(mesh.cfg) ? "configured" : "disabled" });
         }
 
-        const ip = clientIp(mesh, req);
         const wait = limiter.take(ip);
         if (wait > 0) {
           // The body (if any) is not read: close the connection instead of draining it.
@@ -263,13 +290,27 @@ export function createHttpServer(mesh: Mesh): Server {
           );
         }
 
-        if (path === "/admin/invites" || path.startsWith("/admin/invites/")) {
-          return await handleAdminInvites(mesh, req, res, path, context(req, ip), ip);
+        if (path.startsWith("/admin/")) {
+          return await handleAdmin(mesh, req, res, path, context(req, ip), url.searchParams);
         }
         if (path === "/auth/x/login" || path === "/auth/x/callback") {
-          if (req.method !== "GET") return json(res, 405, { error: "method_not_allowed", message: "Open this URL in a browser (GET)." }, { Allow: "GET" });
           const query = url.searchParams;
-          const out = path === "/auth/x/login" ? mesh.xauth.login(query, ip) : await mesh.xauth.callback(query, req.headers.cookie);
+          const verification = path === "/auth/x/login" && query.has("ticket");
+          let out;
+          if (verification && req.method === "POST") {
+            let body: string;
+            try {
+              body = await readBody(req, 1024);
+            } catch (e) {
+              if (e instanceof ClientGone) throw e;
+              return json(res, 413, { error: "invalid" }, { Connection: "close" });
+            }
+            out = mesh.xauth.confirm(query, ip, req.headers.cookie, new URLSearchParams(body).get("confirm"));
+          } else if (req.method !== "GET") {
+            return json(res, 405, { error: "method_not_allowed", message: "Open this URL in a browser (GET)." }, { Allow: "GET" });
+          } else if (verification) out = mesh.xauth.preview(query, ip);
+          else if (path === "/auth/x/login") out = mesh.xauth.login(query, ip);
+          else out = await mesh.xauth.callback(query, req.headers.cookie);
           res.writeHead(out.status, { ...out.headers, "Content-Length": Buffer.byteLength(out.body) });
           return res.end(out.body);
         }

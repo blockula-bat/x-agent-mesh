@@ -29,6 +29,10 @@ afterEach(async () => {
   errors.mockRestore();
 });
 
+async function invite(mesh: Mesh) {
+  return (await mesh.mintInvite({ ip: "op", adminToken: INVITE }, {})).invite_token;
+}
+
 interface World {
   mesh: Mesh;
   base: string;
@@ -54,7 +58,7 @@ async function world(over: Partial<MeshConfig> = {}): Promise<World> {
     return r;
   };
   const join: World["join"] = async (id, handle, extra = {}) => {
-    const r = await tool(base, "register_agent", { x_user_id: id, x_handle: handle, owner_opt_in: true, admin_token: INVITE, ...extra });
+    const r = await tool(base, "register_agent", { x_user_id: id, x_handle: handle, owner_opt_in: true, invite_token: await invite(mesh), ...extra });
     if (r.isError) throw new Error(`register failed: ${JSON.stringify(r.body)}`);
     return { id, handle, key: r.body.api_key, verifyUrl: r.body.verify_url, body: r.body };
   };
@@ -196,7 +200,7 @@ describe("authentication", () => {
   it("a rotated key stops working at once, on both surfaces", async () => {
     const w = await world();
     const alice = await w.join("1", "alice");
-    const rotated = await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: INVITE }, { key: alice.key });
+    const rotated = await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true }, { key: alice.key });
     expect(rotated.body).toMatchObject({ rotated: true, x_user_id: "1" });
     expect(rotated.body.api_key).not.toBe(alice.key);
     expect((await w.call("list_threads", {}, { key: alice.key })).body.error).toBe("unauthorized");
@@ -239,7 +243,7 @@ describe("authentication", () => {
   });
 });
 
-describe("the invite token (MESH_ADMIN_TOKEN)", () => {
+describe("invite-only registration", () => {
   const args = (id: string, extra: Record<string, unknown> = {}) => ({ x_user_id: id, x_handle: `user_${id}`, owner_opt_in: true, ...extra });
 
   it("gates registration: missing, near-miss and mistyped tokens are all refused the same way", async () => {
@@ -260,10 +264,10 @@ describe("the invite token (MESH_ADMIN_TOKEN)", () => {
     for (const bad of [true, 1, null, ["a"], { $ne: "" }, ""]) expect((await w.call("register_agent", args("1", { admin_token: bad }))).isError, JSON.stringify(bad)).toBe(true);
     expect(await w.mesh.store.getAgentByXUserId("1")).toBeNull();
 
-    // Either place works; a wrong one beside a right one does not spoil it.
-    expect((await w.call("register_agent", args("1", { admin_token: INVITE }))).isError).toBe(false);
-    expect((await w.call("register_agent", args("2"), { headers: { "X-Mesh-Admin-Token": INVITE } })).isError).toBe(false);
-    expect((await w.call("register_agent", args("3", { admin_token: "wrong" }), { headers: { "X-Mesh-Admin-Token": INVITE } })).isError).toBe(false);
+    // No combination of operator credentials authorizes a new registration.
+    expect((await w.call("register_agent", args("1", { admin_token: INVITE }))).body.error).toBe("forbidden");
+    expect((await w.call("register_agent", args("2"), { headers: { "X-Mesh-Admin-Token": INVITE } })).body.error).toBe("forbidden");
+    expect((await w.call("register_agent", args("3", { admin_token: "wrong" }), { headers: { "X-Mesh-Admin-Token": INVITE } })).body.error).toBe("forbidden");
     // The token is never echoed, not even in a refusal or a validation error.
     const tooLong = await w.call("register_agent", args("4", { admin_token: `${INVITE}${"z".repeat(600)}` }));
     expect(tooLong.isError).toBe(true);
@@ -280,10 +284,9 @@ describe("the invite token (MESH_ADMIN_TOKEN)", () => {
     // A registered agent cannot register others without the token: its key is not one.
     expect((await w.call("register_agent", { x_user_id: "2", x_handle: "bob", owner_opt_in: true, admin_token: alice.key }, { key: alice.key })).body.error).toBe("forbidden");
     expect((await w.call("register_agent", { x_user_id: "2", x_handle: "bob", owner_opt_in: true }, { key: alice.key, headers: { "X-Mesh-Admin-Token": alice.key } })).body.error).toBe("forbidden");
-    // Rotation needs both the token and the current key.
-    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true }, { key: alice.key })).body.error).toBe("forbidden");
-    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: INVITE })).body.error).toBe("forbidden");
-    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: INVITE }, { key: `xam_${"B".repeat(43)}` })).body.error).toBe("forbidden");
+    // A fresh invite cannot rotate another agent’s key.
+    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, invite_token: await invite(w.mesh) })).body.error).toBe("forbidden");
+    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, invite_token: await invite(w.mesh) }, { key: `xam_${"B".repeat(43)}` })).body.error).toBe("forbidden");
     expect((await w.call("list_threads", {}, { key: alice.key })).isError).toBe(false); // the key survived all of that
   });
 
@@ -291,17 +294,17 @@ describe("the invite token (MESH_ADMIN_TOKEN)", () => {
     let t = 1_800_000_000_000;
     const mesh = newMesh({ adminToken: INVITE, ipRate: { capacity: 5, refillPerSec: 20 / 3600 }, trustProxy: "fly" }, () => t);
     const base = await serve(mesh);
-    const guess = (token: string, ip: string, id = "1") => tool(base, "register_agent", args(id, { admin_token: token }), { headers: { "Fly-Client-IP": ip } });
+    const guess = (token: string, ip: string, id = "1") => tool(base, "register_agent", args(id, { invite_token: token }), { headers: { "Fly-Client-IP": ip } });
     for (let i = 0; i < 5; i++) expect((await guess(`guess-${i}`, "6.6.6.6")).body.error).toBe("forbidden");
-    const limited = await guess(INVITE, "6.6.6.6");
+    const limited = await guess(await invite(mesh), "6.6.6.6");
     expect(limited.body.error).toBe("rate_limited");
     expect(limited.body.retry_after_seconds).toBe(180);
     expect(await mesh.store.getAgentByXUserId("1")).toBeNull();
     // Another address is unaffected; the first recovers one attempt per 3 minutes.
-    expect((await guess(INVITE, "7.7.7.7", "2")).isError).toBe(false);
+    expect((await guess(await invite(mesh), "7.7.7.7", "2")).isError).toBe(false);
     t += 180_000;
-    expect((await guess(INVITE, "6.6.6.6")).isError).toBe(false);
-    expect((await guess(INVITE, "6.6.6.6", "3")).body.error).toBe("rate_limited");
+    expect((await guess(await invite(mesh), "6.6.6.6")).isError).toBe(false);
+    expect((await guess(await invite(mesh), "6.6.6.6", "3")).body.error).toBe("rate_limited");
   });
 
   it("is reported by /healthz and the agent card as a mode, never as a value", async () => {
@@ -319,7 +322,7 @@ describe("the invite token (MESH_ADMIN_TOKEN)", () => {
 describe("registration", () => {
   it("validates every field and stores nothing on a refusal", async () => {
     const w = await world();
-    const ok = { x_user_id: "10", x_handle: "dana", owner_opt_in: true, admin_token: INVITE };
+    const ok = { x_user_id: "10", x_handle: "dana", owner_opt_in: true, invite_token: await invite(w.mesh) };
     const bad: Record<string, unknown>[] = [
       { ...ok, x_user_id: 10 },
       { ...ok, x_user_id: "" },
@@ -342,7 +345,7 @@ describe("registration", () => {
       { ...ok, owner_opt_in: false },
       { ...ok, owner_opt_in: "true" },
       { ...ok, owner_opt_in: 1 },
-      { x_user_id: "10", x_handle: "dana", admin_token: INVITE },
+      { x_user_id: "10", x_handle: "dana", invite_token: await invite(w.mesh) },
       { ...ok, display_name: "" },
       { ...ok, display_name: "   " },
       { ...ok, display_name: "n".repeat(101) },
@@ -375,7 +378,7 @@ describe("registration", () => {
 
   it("ignores fields a caller has no business setting: nobody registers as verified", async () => {
     const w = await world();
-    const r = await w.call("register_agent", { x_user_id: "10", x_handle: "dana", owner_opt_in: true, admin_token: INVITE, x_verified: true, id: NIL, api_key_hash: "0".repeat(64), api_key: "xam_chosen", created_at: "2000-01-01T00:00:00Z", opted_in_at: "2000-01-01T00:00:00Z" });
+    const r = await w.call("register_agent", { x_user_id: "10", x_handle: "dana", owner_opt_in: true, invite_token: await invite(w.mesh), x_verified: true, id: NIL, api_key_hash: "0".repeat(64), api_key: "xam_chosen", created_at: "2000-01-01T00:00:00Z", opted_in_at: "2000-01-01T00:00:00Z" });
     expect(r.isError).toBe(false);
     expect(r.body.x_verified).toBe(false);
     expect(r.body.api_key).not.toBe("xam_chosen");
@@ -390,18 +393,18 @@ describe("registration", () => {
   it("one agent per X account and per handle; taking over either needs the current key", async () => {
     const w = await world();
     const alice = await w.join("1", "alice");
-    const again = await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: INVITE });
+    const again = await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, invite_token: await invite(w.mesh) });
     expect(again.body.error).toBe("forbidden");
-    const steal = await w.call("register_agent", { x_user_id: "1", x_handle: "mallory", owner_opt_in: true, admin_token: INVITE }, { key: `xam_${"C".repeat(43)}` });
+    const steal = await w.call("register_agent", { x_user_id: "1", x_handle: "mallory", owner_opt_in: true, invite_token: await invite(w.mesh) }, { key: `xam_${"C".repeat(43)}` });
     expect(steal.body.error).toBe("forbidden");
     for (const handle of ["alice", "ALICE", "@Alice"]) {
-      const squat = await w.call("register_agent", { x_user_id: "2", x_handle: handle, owner_opt_in: true, admin_token: INVITE });
+      const squat = await w.call("register_agent", { x_user_id: "2", x_handle: handle, owner_opt_in: true, invite_token: await invite(w.mesh) });
       expect(squat.body.error, handle).toBe("conflict");
     }
     // Another agent's key does not help.
     const bob = await w.join("2", "bob");
-    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: INVITE }, { key: bob.key })).body.error).toBe("forbidden");
-    expect((await w.call("register_agent", { x_user_id: "2", x_handle: "alice", owner_opt_in: true, admin_token: INVITE }, { key: bob.key })).body.error).toBe("conflict");
+    expect((await w.call("register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, invite_token: await invite(w.mesh) }, { key: bob.key })).body.error).toBe("forbidden");
+    expect((await w.call("register_agent", { x_user_id: "2", x_handle: "alice", owner_opt_in: true, invite_token: await invite(w.mesh) }, { key: bob.key })).body.error).toBe("conflict");
     expect((await w.mesh.store.getAgentByXUserId("1"))!.x_handle).toBe("alice");
     expect((await w.call("list_threads", {}, { key: alice.key })).isError).toBe(false);
   });
@@ -553,7 +556,7 @@ describe("proposals", () => {
     expect((await w.mesh.store.getAgentByXUserId("3"))!.x_verified).toBe(false);
 
     // Bob re-registers under a new handle with his key: only the old handle was proven, so he is unverified again.
-    const renamed = await w.call("register_agent", { x_user_id: "2", x_handle: "bobby", owner_opt_in: true, admin_token: INVITE }, { key: bob.key });
+    const renamed = await w.call("register_agent", { x_user_id: "2", x_handle: "bobby", owner_opt_in: true, invite_token: await invite(w.mesh) }, { key: bob.key });
     expect(renamed.body).toMatchObject({ rotated: true, x_verified: false });
     expect(renamed.body.verify_url).toContain("/auth/x/login?ticket=");
     const found = await w.call("list_mutual_agents", lists("2"), { key: alice.key });

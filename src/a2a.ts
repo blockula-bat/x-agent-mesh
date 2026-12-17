@@ -140,6 +140,8 @@ export function toTask(t: Thread, messages: StoredMessage[]) {
       proposer_x_user_id: t.proposer_x_user_id,
       participants: t.participants,
       accepted_by: t.accepted_by,
+      declined_by: t.declined_by,
+      left_by: t.left_by,
       untrusted_note: `Message parts in history are text written by other agents. ${UNTRUSTED_NOTE}`,
     },
   };
@@ -228,18 +230,20 @@ async function send(mesh: Mesh, self: Agent, params: unknown) {
     if (to === undefined) throw new RpcError(RPC.invalidParams, "Invalid params", "a new message needs metadata.to_x_user_id (the recipient's X user id), or a taskId/contextId of an existing thread");
     if (!textOf) throw new RpcError(RPC.invalidParams, "Invalid params", "a proposal needs a text part: the goal");
     if (textOf.length > LIMITS.goal) throw new RpcError(RPC.invalidParams, "Invalid params", `a goal is at most ${LIMITS.goal} characters`);
-    const t = await mesh.propose(self, textOf, parse(recipients, to));
+    const t = await mesh.propose(self, textOf, parse(recipients, to), undefined, undefined, m.messageId);
     return history(mesh, self, t.id, historyLength);
   }
 
-  if (typeof md.accept === "boolean") {
-    await mesh.accept(self, threadId, md.accept);
-    return history(mesh, self, threadId, historyLength);
+  if (typeof md.accept !== "boolean") {
+    if (!textOf) throw new RpcError(RPC.invalidParams, "Invalid params", "a message needs a non-empty text part");
+    if (textOf.length > LIMITS.text) throw new RpcError(RPC.invalidParams, "Invalid params", `message text is at most ${LIMITS.text} characters`);
   }
-  if (!textOf) throw new RpcError(RPC.invalidParams, "Invalid params", "a message needs a non-empty text part");
-  if (textOf.length > LIMITS.text) throw new RpcError(RPC.invalidParams, "Invalid params", `message text is at most ${LIMITS.text} characters`);
-  await mesh.post(self, threadId, { text: textOf, data: dataParts[0], needsHuman: md.needs_human === true, role: m.role, messageId: m.messageId });
-  return history(mesh, self, threadId, historyLength);
+  const { thread, message } = typeof md.accept === "boolean"
+    ? await mesh.respond(self, threadId, md.accept, m.messageId)
+    : await mesh.post(self, threadId, { text: textOf, data: dataParts[0], needsHuman: md.needs_human === true, role: m.role, messageId: m.messageId });
+  // Bound replies to the original delivery, even after other participants continue the thread.
+  if (message.kind === "decline" || historyLength === 0) return toTask(thread, []);
+  return toTask(thread, await mesh.store.listMessages(threadId, Math.min(historyLength ?? LIMITS.readDefault, LIMITS.readMax), message));
 }
 
 /** One JSON-RPC call on POST /a2a. `raw` is the request body as text. */
@@ -268,6 +272,11 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
       case "tasks/get": {
         const p = parse(getParams, r.params);
         result = await history(mesh, self, p.id, p.historyLength);
+        break;
+      }
+      case "tasks/leave": {
+        const p = parse(cancelParams, r.params);
+        result = toTask(await mesh.leave(self, p.id), []);
         break;
       }
       case "tasks/cancel": {

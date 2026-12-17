@@ -1,12 +1,12 @@
 // SQLite persistence (the default store), on Node's built-in `node:sqlite`: no npm dependency.
-// Same three tables as the Supabase DDL in supabase/migrations, translated: uuids and timestamps
+// Same tables as the Supabase DDL in supabase/migrations, translated: uuids and timestamps
 // are TEXT (ISO 8601, UTC), booleans are 0/1, arrays and the A2A message are JSON text.
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { retiredHandle, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
-import { handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, StoreError, THREAD_OVERHEAD_BYTES, xUserIdTaken, type WriteOptions } from "./store-shared.js";
+import { threadState, type MessageOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
+import { staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, StoreError, THREAD_OVERHEAD_BYTES, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 const SCHEMA = `
 create table if not exists mesh_agents (
@@ -65,6 +65,14 @@ create table if not exists mesh_thread_participants (
   primary key (x_user_id, thread_id)
 ) without rowid;
 create index if not exists mesh_thread_participants_thread_idx on mesh_thread_participants (thread_id);
+create table if not exists mesh_admin_audit (
+  id integer primary key,
+  actor text not null,
+  action text not null,
+  target text not null,
+  created_at text not null,
+  details text not null check (json_valid(details))
+);
 create table if not exists mesh_meta (
   key text primary key,
   value text not null
@@ -150,15 +158,59 @@ export class SqliteStore implements Store {
   constructor(path: string) {
     const { DatabaseSync } = loadSqlite();
     this.path = path === ":memory:" ? path : resolve(path);
-    if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
+    if (this.path !== ":memory:") {
+      mkdirSync(dirname(this.path), { recursive: true });
+      // SQLite inherits the database mode for new sidecars. Secure existing files before use.
+      closeSync(openSync(this.path, "a", 0o600));
+      chmodSync(this.path, 0o600);
+      for (const suffix of ["-wal", "-shm"]) {
+        try {
+          chmodSync(this.path + suffix, 0o600);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+        }
+      }
+    }
     this.db = new DatabaseSync(this.path);
     this.db.exec("pragma journal_mode = WAL; pragma foreign_keys = ON; pragma busy_timeout = 5000;");
     this.db.exec(SCHEMA);
     this.db.exec(SCHEMA_ADDITIONS);
+    this.tx(() => {
+      const columns = this.all("pragma table_info(mesh_agents)").map((r) => r.name);
+      if (!columns.includes("ban_reason")) this.db.exec("alter table mesh_agents add column ban_reason text");
+      if (!columns.includes("quota_bytes")) this.db.exec("alter table mesh_agents add column quota_bytes integer check (quota_bytes >= 0)");
+    });
+    this.tx(() => {
+      const columns = this.all("pragma table_info(mesh_threads)").map((r) => r.name);
+      for (const name of ["declined_by", "left_by"]) {
+        if (!columns.includes(name)) this.db.exec(`alter table mesh_threads add column ${name} text not null default '[]' check (json_valid(${name}))`);
+      }
+    });
+    this.ensureMessageIndex();
     this.ensureHandleIndex();
     this.backfillParticipants();
     const columnAdded = this.ensureUsageColumn();
     this.usageAtStart = this.syncUsage(columnAdded);
+  }
+
+  /** Preserve every historical row and its byte count. Only the first delivery of each
+   * legacy id participates in the new unique index. New rows default to indexed. */
+  private ensureMessageIndex() {
+    this.tx(() => {
+      const columns = this.all("pragma table_info(mesh_messages)").map((r) => r.name);
+      if (!columns.includes("result_state")) this.db.exec("alter table mesh_messages add column result_state text");
+      if (!columns.includes("legacy_duplicate")) {
+        this.db.exec(`alter table mesh_messages add column legacy_duplicate integer not null default 0;
+          with ranked as (
+            select rowid as r, row_number() over (
+              partition by thread_id, from_x_user_id, json_extract(message, '$.messageId') order by rowid
+            ) as n from mesh_messages where json_extract(message, '$.messageId') is not null
+          )
+          update mesh_messages set legacy_duplicate = 1 where rowid in (select r from ranked where n > 1)`);
+      }
+      this.db.exec(`create unique index if not exists mesh_messages_id_uniq
+        on mesh_messages(thread_id, from_x_user_id, json_extract(message, '$.messageId')) where legacy_duplicate = 0`);
+    });
   }
 
   /** What the usage counters looked like when the store was opened, and what bringing them up to date took (for the start-up log). */
@@ -417,6 +469,22 @@ export class SqliteStore implements Store {
     return row;
   }
 
+  async getAgentById(id: string) {
+    return agent(this.get("select * from mesh_agents where id = ?", id));
+  }
+  async listAgents(limit: number, offset: number) {
+    return this.all("select * from mesh_agents order by id limit ? offset ?", limit, offset).map((r) => agent(r)!);
+  }
+  async writeAudit(entry: NewAuditEntry) {
+    this.run(() => this.db.prepare("insert into mesh_admin_audit (actor, action, target, created_at, details) values (?, ?, ?, ?, ?)")
+      .run(entry.actor, entry.action, entry.target, this.stamp(), JSON.stringify(entry.details)));
+  }
+  async listAudit(limit: number, before = Number.MAX_SAFE_INTEGER): Promise<AuditEntry[]> {
+    return this.all("select * from mesh_admin_audit where id < ? order by id desc limit ?", before, limit).map((r) => ({
+      id: Number(r.id), actor: String(r.actor), action: String(r.action), target: String(r.target),
+      created_at: String(r.created_at), details: JSON.parse(String(r.details)),
+    }));
+  }
   async getAgentByXUserId(xUserId: string) {
     return agent(this.get("select * from mesh_agents where x_user_id = ?", xUserId));
   }
@@ -445,10 +513,10 @@ export class SqliteStore implements Store {
       )!;
     });
   }
-  async updateAgent(xUserId: string, patch: AgentPatch) {
+  async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string) {
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
-    for (const col of ["x_handle", "agent_card_url", "display_name", "owner_opt_in", "opted_in_at", "api_key_hash", "x_verified"] as const) {
+    for (const col of ["x_handle", "agent_card_url", "display_name", "owner_opt_in", "opted_in_at", "api_key_hash", "x_verified", "created_at", "ban_reason", "quota_bytes"] as const) {
       const v = patch[col];
       if (v === undefined) continue;
       sets.push(`${col} = ?`);
@@ -457,6 +525,7 @@ export class SqliteStore implements Store {
     return this.tx(() => {
       if (patch.x_handle !== undefined) this.checkHandleFree(patch.x_handle, xUserId);
       const current = this.get("select updated_at from mesh_agents where x_user_id = ?", xUserId);
+      if (ifUpdatedAt !== undefined && current?.updated_at !== ifUpdatedAt) throw staleAgent();
       sets.push("updated_at = ?");
       params.push(this.stamp(current?.updated_at as string | undefined));
       return agent(this.must(`update mesh_agents set ${sets.join(", ")} where x_user_id = ? returning *`, ...params, xUserId))!;
@@ -482,11 +551,15 @@ export class SqliteStore implements Store {
     return thread(this.get("select * from mesh_threads where id = ?", id));
   }
   async updateThread(id: string, patch: ThreadPatch, ifUpdatedAt: string) {
+    return this.patchThread(id, patch, ifUpdatedAt);
+  }
+  private patchThread(id: string, patch: ThreadPatch, ifUpdatedAt: string) {
     const sets: string[] = [];
     const params: SQLInputValue[] = [];
-    if (patch.accepted_by !== undefined) {
-      sets.push("accepted_by = ?");
-      params.push(JSON.stringify(patch.accepted_by));
+    for (const col of ["accepted_by", "declined_by", "left_by"] as const) {
+      if (patch[col] === undefined) continue;
+      sets.push(`${col} = ?`);
+      params.push(JSON.stringify(patch[col]));
     }
     if (patch.status !== undefined) {
       sets.push("status = ?");
@@ -501,36 +574,58 @@ export class SqliteStore implements Store {
   async listThreadsFor(xUserId: string, status?: ThreadStatus) {
     // CROSS JOIN fixes the join order: this agent's rows first (primary-key prefix), then each
     // thread by id. Left to itself the planner may walk every thread in updated_at order instead.
-    const from = "from mesh_thread_participants p cross join mesh_threads t on t.id = p.thread_id where p.x_user_id = ?";
+    const from = `from mesh_thread_participants p cross join mesh_threads t on t.id = p.thread_id where p.x_user_id = ?
+      and not exists (select 1 from json_each(t.declined_by) where value = p.x_user_id)
+      and not exists (select 1 from json_each(t.left_by) where value = p.x_user_id)`;
     const rows = status
       ? this.all(`select t.* ${from} and t.status = ? order by t.updated_at desc, t.rowid desc limit 100`, xUserId, status)
       : this.all(`select t.* ${from} order by t.updated_at desc, t.rowid desc limit 100`, xUserId);
     return rows.map((r) => thread(r)!);
   }
-  async insertMessage(m: NewMessage, opts?: WriteOptions) {
+  private existingMessage(threadId: string, sender: string, messageId: string) {
+    return message(this.get(`select * from mesh_messages where thread_id = ? and from_x_user_id = ?
+      and json_extract(message, '$.messageId') = ? and legacy_duplicate = 0`, threadId, sender, messageId));
+  }
+  async getMessageById(threadId: string, sender: string, messageId: string) {
+    return this.existingMessage(threadId, sender, messageId);
+  }
+  async insertMessage(m: NewMessage, opts?: MessageOptions) {
     return this.tx(() => {
+      const id = m.message.messageId;
+      const previous = typeof id === "string" && this.existingMessage(m.thread_id, m.from_x_user_id, id);
+      if (previous) return previous;
+      const change = opts?.transition;
+      let state = m.result_state ? JSON.stringify(m.result_state) : null;
+      if (change) {
+        const t = Object.keys(change.patch).length
+          ? this.patchThread(m.thread_id, change.patch, change.expected)
+          : thread(this.get("select * from mesh_threads where id = ? and updated_at = ?", m.thread_id, change.expected));
+        if (!t) throw staleThread();
+        state = JSON.stringify(threadState(t));
+      }
       const row = message(
         this.must(
-          "insert into mesh_messages (id, thread_id, from_x_user_id, kind, message, needs_human, created_at) values (?, ?, ?, ?, ?, ?, ?) returning *",
-          m.id ?? randomUUID(), m.thread_id, m.from_x_user_id, m.kind, JSON.stringify(m.message), m.needs_human ? 1 : 0, this.stamp(),
+          "insert into mesh_messages (id, thread_id, from_x_user_id, kind, message, needs_human, created_at, result_state) values (?, ?, ?, ?, ?, ?, ?, ?) returning *",
+          m.id ?? randomUUID(), m.thread_id, m.from_x_user_id, m.kind, JSON.stringify(m.message), m.needs_human ? 1 : 0, this.stamp(), state,
         ),
       )!;
       this.count(row.from_x_user_id, "mesh_messages", row.id, opts);
       return row;
     });
   }
-  async listMessages(threadId: string, limit: number) {
+  async listMessages(threadId: string, limit: number, through?: StoredMessage) {
     const n = Math.max(0, Math.floor(limit));
-    return this.all("select * from mesh_messages where thread_id = ? order by rowid desc limit ?", threadId, n)
-      .reverse()
-      .map((r) => message(r)!);
+    const rows = through
+      ? this.all("select * from mesh_messages where thread_id = ? and rowid <= (select rowid from mesh_messages where id = ?) order by rowid desc limit ?", threadId, through.id, n)
+      : this.all("select * from mesh_messages where thread_id = ? order by rowid desc limit ?", threadId, n);
+    return rows.reverse().map((r) => message(r)!);
   }
 
   // ---- single-use invites ----
   async insertInvite(i: NewInvite) {
     return invite(this.must(
       "insert into mesh_invites (id, token_hash, x_user_id, x_handle, note, created_at, expires_at) values (?, ?, ?, ?, ?, ?, ?) returning *",
-      randomUUID(), i.token_hash, i.x_user_id, i.x_handle, i.note, this.stamp(), i.expires_at,
+      i.id ?? randomUUID(), i.token_hash, i.x_user_id, i.x_handle, i.note, this.stamp(), i.expires_at,
     ))!;
   }
   async getInviteByHash(tokenHash: string) {
@@ -554,10 +649,10 @@ export class SqliteStore implements Store {
   }
 
   // ---- reclaiming a squatted, unverified registration ----
-  async reclaimAgent(xUserId: string, a: NewAgent) {
+  async reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string) {
     return this.tx(() => {
-      const old = this.get("select id from mesh_agents where x_user_id = ? and x_verified = 0", xUserId);
-      if (!old || a.x_user_id !== xUserId) return null;
+      const old = this.get("select id, updated_at from mesh_agents where x_user_id = ? and x_verified = 0 and ban_reason is null", xUserId);
+      if (!old || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt) || a.x_user_id !== xUserId) return null;
       this.checkHandleFree(a.x_handle, xUserId);
       const at = this.stamp();
       // A new id: verification links issued for the old registration no longer match it.
@@ -567,10 +662,10 @@ export class SqliteStore implements Store {
       ))!;
     });
   }
-  async retireUnverifiedAgent(xUserId: string) {
+  async retireUnverifiedAgent(xUserId: string, ifUpdatedAt?: string) {
     return this.tx(() => {
-      const old = this.get("select id from mesh_agents where x_user_id = ? and x_verified = 0", xUserId);
-      if (!old) return false;
+      const old = this.get("select id, updated_at from mesh_agents where x_user_id = ? and x_verified = 0 and ban_reason is null", xUserId);
+      if (!old || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt)) return false;
       this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(), xUserId);
       return true;
     });
@@ -606,6 +701,8 @@ function agent(r: Row | undefined): Agent | null {
     opted_in_at: text(r.opted_in_at),
     x_verified: Boolean(r.x_verified),
     api_key_hash: text(r.api_key_hash),
+    ban_reason: text(r.ban_reason),
+    quota_bytes: r.quota_bytes == null ? null : Number(r.quota_bytes),
     stored_bytes: Number(r.stored_bytes ?? 0),
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
@@ -619,6 +716,8 @@ function thread(r: Row | undefined): Thread | null {
     proposer_x_user_id: String(r.proposer_x_user_id),
     participants: JSON.parse(String(r.participants)) as string[],
     accepted_by: JSON.parse(String(r.accepted_by)) as string[],
+    declined_by: JSON.parse(String(r.declined_by)) as string[],
+    left_by: JSON.parse(String(r.left_by)) as string[],
     status: r.status as ThreadStatus,
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
@@ -633,6 +732,7 @@ function message(r: Row | undefined): StoredMessage | null {
     kind: r.kind as StoredMessage["kind"],
     message: JSON.parse(String(r.message)) as Record<string, unknown>,
     needs_human: Boolean(r.needs_human),
+    ...(r.result_state ? { result_state: JSON.parse(String(r.result_state)) } : {}),
     created_at: String(r.created_at),
   };
 }

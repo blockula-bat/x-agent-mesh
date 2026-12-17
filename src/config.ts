@@ -68,12 +68,12 @@ export interface MeshConfig {
   mutualTtlMs: number;
   /**
    * MESH_TRUST_PROXY=1: take the client IP from the last X-Forwarded-For hop.
-   * MESH_TRUST_PROXY=fly: take it from Fly-Client-IP, which Fly's proxy sets itself (falls back to the last X-Forwarded-For hop).
+   * MESH_TRUST_PROXY=fly: take it from Fly-Client-IP, which Fly's proxy sets itself (falls back to the socket peer).
    */
   trustProxy: boolean | "fly";
   /**
-   * MESH_ADMIN_TOKEN: when non-empty, register_agent needs this invite token (argument `admin_token`
-   * or header `X-Mesh-Admin-Token`). Empty = registration is open. A secret: never log it.
+   * MESH_ADMIN_TOKEN authenticates operators. When set, new registrations require single-use
+   * invites. Empty = registration is open and admin routes are disabled. Never log it.
    */
   adminToken: string;
   /** X_CLIENT_ID, X_CLIENT_SECRET, X_REDIRECT_URI, X_OAUTH_SCOPES. */

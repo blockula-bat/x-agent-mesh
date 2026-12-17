@@ -2,7 +2,7 @@
 // bytes an agent has stored are counted.
 // Kept apart from store.ts so that sqlite-store.ts can import values without an import cycle.
 
-export type StoreErrorCode = "handle_taken" | "x_user_id_taken" | "quota_exceeded";
+export type StoreErrorCode = "stale_thread" | "stale_agent" | "handle_taken" | "x_user_id_taken" | "quota_exceeded";
 
 /**
  * A write the store refused for a reason the caller can act on. Every other database failure stays
@@ -20,6 +20,8 @@ export class StoreError extends Error {
   }
 }
 
+export const staleThread = () => new StoreError("stale_thread", "The thread changed.");
+export const staleAgent = () => new StoreError("stale_agent", "The agent changed. Authenticate again.");
 export const handleTaken = () => new StoreError("handle_taken", "This x_handle is already registered to a different x_user_id.");
 export const xUserIdTaken = () => new StoreError("x_user_id_taken", "This x_user_id is already registered.");
 export const quotaExceeded = (usedBytes: number, neededBytes: number, limitBytes: number) =>

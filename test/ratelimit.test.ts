@@ -181,9 +181,10 @@ describe("per-agent write budget", () => {
     const mesh = newMesh(budget(4000));
     const { alice, threadId } = await activeThread(mesh);
     const { handleA2A } = await import("../src/a2a.js");
-    const send = () => handleA2A(mesh, alice.ctx, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "message/send", params: { message: { role: "agent", messageId: "m", taskId: threadId, parts: [{ kind: "text", text: "z".repeat(2000) }] } } }));
+    const send = (messageId = "m") => handleA2A(mesh, alice.ctx, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "message/send", params: { message: { role: "agent", messageId, taskId: threadId, parts: [{ kind: "text", text: "z".repeat(2000) }] } } }));
     expect((await send()).status).toBe(200);
-    const limited = await send();
+    expect((await send()).status).toBe(200); // replay does not use the write budget
+    const limited = await send("another");
     expect(limited.status).toBe(429);
     expect(Number(limited.headers?.["Retry-After"])).toBeGreaterThan(0);
     expect((limited.body as any).error.code).toBe(-32029);

@@ -1,3 +1,4 @@
+import { login } from "./http-helpers.js";
 import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,14 +61,6 @@ async function setup(over: Partial<MeshConfig> = {}, now?: () => number) {
   /** verify_url points at the public URL; the test server listens elsewhere. */
   const local = (verifyUrl: string) => verifyUrl.replace("https://mesh.test", base);
   return { mesh, base, local };
-}
-
-/** GET /auth/x/login without following the redirect. */
-async function login(url: string) {
-  const res = await realFetch(url, { redirect: "manual" });
-  const location = res.headers.get("location");
-  const setCookie = res.headers.get("set-cookie") ?? "";
-  return { res, setCookie, cookie: setCookie.split(";")[0] ?? "", authorize: location ? new URL(location) : null, location };
 }
 
 async function callback(base: string, params: Record<string, string>, cookie?: string) {
@@ -153,7 +146,7 @@ describe("tickets", () => {
 
     const fresh = await call(s.mesh, a.ctx, "start_x_verification");
     expect(fresh.isError).toBe(false);
-    expect(fresh.body).toMatchObject({ x_user_id: "1", x_handle: "alice", x_verified: false });
+    expect(fresh.body).toMatchObject({ agent_id: a.body.agent_id, x_user_id: "1", x_handle: "alice", x_verified: false });
     expect(fresh.body.verify_url).toMatch(/\/auth\/x\/login\?ticket=[A-Za-z0-9_-]{43}$/);
     expect(fresh.body.verify_url).not.toBe(a.verifyUrl);
     expect((await login(s.local(a.verifyUrl))).res.status).toBe(400); // replaced
@@ -520,7 +513,7 @@ describe("MESH_REQUIRE_VERIFIED with X OAuth", () => {
     const l = await login(`${s.base}/auth/x/login`);
     expect((await callback(s.base, { code: "c", state: l.authorize!.searchParams.get("state")! }, l.cookie)).status).toBe(200);
     expect(await s.mesh.store.getAgentByXUserId("1")).toBeNull();
-    const ok = await call(s.mesh, { ip: "a" }, "register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: "invite-token" });
+    const ok = await call(s.mesh, { ip: "a" }, "register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, invite_token: (await s.mesh.mintInvite({ ip: "op", adminToken: "invite-token" }, {})).invite_token });
     expect(ok.body.verify_url).toContain("/auth/x/login?ticket=");
   });
 

@@ -4,7 +4,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { LIMITS, type MeshConfig } from "./config.js";
 import { RateLimiter } from "./ratelimit.js";
-import { messageBytes, StoreError, threadBytes, type Agent, type Invite, type MessageKind, type NewThread, type Store, type StoredMessage, type Thread, type ThreadStatus } from "./store.js";
+import { messageBytes, StoreError, threadBytes, threadState, type Agent, type AgentPatch, type Invite, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
 import { UNVERIFIED_NOTE, XAuth } from "./xauth.js";
 
@@ -26,7 +26,7 @@ export class MeshError extends Error {
 export interface CallContext {
   apiKey?: string;
   ip: string;
-  /** The registration invite token from the X-Mesh-Admin-Token header (HTTP) or MESH_ADMIN_TOKEN (stdio). */
+  /** Operator authentication for /admin only. */
   adminToken?: string;
 }
 
@@ -35,6 +35,7 @@ const sameHash = (a: string, b: string) => a.length === b.length && timingSafeEq
 /** Constant-time comparison of two secrets of any length: both are hashed first, so the lengths always match. */
 const sameSecret = (a: string, b: string) => timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OPEN: ThreadStatus[] = ["active", "input_required"];
 const TERMINAL: ThreadStatus[] = ["completed", "declined", "canceled"];
 const NO_THREAD = "No such thread, or you are not a participant in it.";
@@ -51,7 +52,7 @@ export interface RegisterInput {
   display_name?: string;
 }
 
-/** Registration credentials: the operator token (admin_token argument), or a single-use invite. */
+/** Only inviteToken authorizes registration. The obsolete argument gets a generic refusal. */
 export interface RegisterAuth {
   adminToken?: string;
   inviteToken?: string;
@@ -76,6 +77,8 @@ export const UNVERIFIED_HOLD_MS = 24 * 3_600_000;
 export type InviteStatus = "unused" | "used" | "revoked" | "expired";
 
 
+type Delivery = { thread: Thread; message: StoredMessage };
+
 export interface PostInput {
   text: string;
   data?: Record<string, unknown>;
@@ -85,6 +88,22 @@ export interface PostInput {
   kind?: MessageKind;
   role?: "agent" | "user";
   messageId?: string;
+}
+
+function participates(t: Thread, id: string) {
+  return t.participants.includes(id) && !t.declined_by.includes(id) && !t.left_by.includes(id);
+}
+
+function participation(t: Thread, id: string, decision: "accept" | "decline" | "leave"): ThreadPatch {
+  const accepted_by = t.accepted_by.filter((p) => p !== id);
+  if (decision === "accept") accepted_by.push(id);
+  const declined_by = decision === "decline" ? [...t.declined_by, id] : t.declined_by;
+  const left_by = decision === "leave" ? [...t.left_by, id] : t.left_by;
+  const remaining = t.participants.filter((p) => p !== t.proposer_x_user_id && !declined_by.includes(p) && !left_by.includes(p));
+  let status = t.status;
+  if (!remaining.length) status = "declined";
+  else if (status === "proposed" && remaining.every((p) => accepted_by.includes(p))) status = "active";
+  return { accepted_by, declined_by, left_by, status };
 }
 
 export class Mesh {
@@ -136,13 +155,13 @@ export class Mesh {
   // concurrent writes cannot slip past together).
 
   /** The most `stored_bytes` a write may leave the agent at, or undefined when there is no quota. `control`: see LIMITS.quotaControlReserveBytes. */
-  private quotaLimit(control = false): number | undefined {
-    const quota = this.cfg.agentQuotaBytes;
+  private quotaLimit(self: Agent, control = false): number | undefined {
+    const quota = self.quota_bytes ?? this.cfg.agentQuotaBytes;
     return quota > 0 ? quota + (control ? LIMITS.quotaControlReserveBytes : 0) : undefined;
   }
 
-  private quotaError(usedBytes: number): MeshError {
-    const quota = this.cfg.agentQuotaBytes;
+  private quotaError(self: Agent, usedBytes: number): MeshError {
+    const quota = self.quota_bytes ?? this.cfg.agentQuotaBytes;
     const kb = (n: number) => Math.ceil(n / 1024);
     return new MeshError(
       "quota_exceeded",
@@ -154,23 +173,23 @@ export class Mesh {
 
   /** What an agent has stored and may store; `quota_bytes` is null when the mesh has no quota. */
   storage(self: Agent): { used_bytes: number; quota_bytes: number | null } {
-    return { used_bytes: Number(self.stored_bytes) || 0, quota_bytes: this.cfg.agentQuotaBytes > 0 ? this.cfg.agentQuotaBytes : null };
+    return { used_bytes: Number(self.stored_bytes) || 0, quota_bytes: this.quotaLimit(self) ?? null };
   }
 
   /** Refuses, before anything is changed, a write of `bytes` stored bytes that would take `self` past its quota. Returns the limit to pass to the store. */
   private admit(self: Agent, bytes: number, control = false): number | undefined {
-    const limit = this.quotaLimit(control);
+    const limit = this.quotaLimit(self, control);
     const used = Number(self.stored_bytes) || 0;
-    if (limit !== undefined && used + bytes > limit) throw this.quotaError(used);
+    if (limit !== undefined && used + bytes > limit) throw this.quotaError(self, used);
     return limit;
   }
 
   /** Runs a store write, turning the store's own quota refusal (a concurrent write got there first) into the same error `admit` gives. */
-  private async stored<T>(write: () => Promise<T>): Promise<T> {
+  private async stored<T>(self: Agent, write: () => Promise<T>): Promise<T> {
     try {
       return await write();
     } catch (e) {
-      if (e instanceof StoreError && e.code === "quota_exceeded") throw this.quotaError(e.usage?.usedBytes ?? 0);
+      if (e instanceof StoreError && e.code === "quota_exceeded") throw this.quotaError(self, e.usage?.usedBytes ?? 0);
       throw e;
     }
   }
@@ -194,41 +213,18 @@ export class Mesh {
           : "An agent API key is required: send `Authorization: Bearer <key>` (HTTP) or set MESH_AGENT_KEY (stdio). Call register_agent to get one.",
       );
     }
+    if (agent.ban_reason) throw new MeshError("forbidden", "This agent is banned.");
     this.limit(this.agentLimiter, agent.id, "this agent");
     return agent;
   }
 
   // ---- registration ----
 
-  /**
-   * The only place agents and keys are created, so gating it gates every write: all other tools and
-   * every A2A call need a key issued here. `adminToken` is the tool argument; ctx.adminToken the header.
-   */
-  async register(ctx: CallContext, input: RegisterInput, auth: string | RegisterAuth = {}) {
-    const { adminToken, inviteToken } = typeof auth === "string" ? { adminToken: auth, inviteToken: undefined } : auth;
-    // The limit is taken first, so wrong-token attempts count against the per-IP bucket too.
+  async register(ctx: CallContext, input: RegisterInput, auth: RegisterAuth = {}) {
     this.limit(this.ipLimiter, ctx.ip, "registrations from this address");
-    const required = this.cfg.adminToken;
-    const offered = [adminToken, ctx.adminToken].filter((t): t is string => typeof t === "string" && t !== "");
-    const operator = required !== "" && offered.some((t) => sameSecret(t, required));
-    let invite: Invite | null = null;
-    if (required && !operator) {
-      // An invite passed as admin_token (the old argument name) is accepted too.
-      const candidate = inviteToken || (offered.length === 1 ? offered[0] : undefined);
-      if (candidate) {
-        invite = await this.checkInvite(candidate, input);
-      } else {
-        throw new MeshError(
-          "forbidden",
-          offered.length
-            ? "Invalid registration invite token."
-            : "Registration on this mesh is invite-only: pass a single-use invite token from the operator as the `invite_token` argument.",
-        );
-      }
-    }
-    // Serializes registrations in this process, so an invite claim and the writes that follow it,
-    // and the unverified-hold checks, do not interleave with another registration.
-    return this.serial(() => this.registerChecked(ctx, input, invite));
+    // Check ownership inside the same queue as the claim and write. A current key authorizes
+    // rotation only for its own registration, even if the caller also supplied an invite.
+    return this.serial(() => this.registerChecked(ctx, input, auth));
   }
 
   private regChain: Promise<unknown> = Promise.resolve();
@@ -261,14 +257,25 @@ export class Mesh {
 
   /** True when `a` is unverified and its registration is at least UNVERIFIED_HOLD_MS old. */
   staleUnverified(a: Agent): boolean {
-    return !a.x_verified && this.now() - Date.parse(a.created_at) >= UNVERIFIED_HOLD_MS;
+    return !a.ban_reason && !a.x_verified && this.now() - Date.parse(a.created_at) >= UNVERIFIED_HOLD_MS;
   }
 
-  private async registerChecked(ctx: CallContext, input: RegisterInput, invite: Invite | null) {
+  private async registerChecked(ctx: CallContext, input: RegisterInput, auth: RegisterAuth) {
     const idTaken = () => new MeshError("forbidden", "This x_user_id is already registered. Re-registering (which rotates the key) requires the agent's current API key as the bearer token / MESH_AGENT_KEY.");
     const handleTaken = () => new MeshError("conflict", "This x_handle is already registered to a different x_user_id.");
     const existing = await this.store.getAgentByXUserId(input.x_user_id);
     const rotating = Boolean(existing && ctx.apiKey && existing.api_key_hash && sameHash(sha256(ctx.apiKey), existing.api_key_hash));
+    if (ctx.apiKey && (rotating ? existing : await this.store.getAgentByKeyHash(sha256(ctx.apiKey)))?.ban_reason) {
+      throw new MeshError("forbidden", "This agent is banned.");
+    }
+    let invite: Invite | null = null;
+    if (this.cfg.adminToken && !rotating) {
+      if (!auth.inviteToken) {
+        if (auth.adminToken || ctx.adminToken) throw new MeshError("forbidden", "Invalid registration invite token.");
+        throw new MeshError("forbidden", "Registration on this mesh is invite-only. Pass a single-use invite from the operator as invite_token.");
+      }
+      invite = await this.checkInvite(auth.inviteToken, input);
+    }
     if (existing && !rotating && !this.staleUnverified(existing)) throw idTaken();
     const reclaim = Boolean(existing && !rotating);
     const holder = await this.store.getAgentByHandle(input.x_handle);
@@ -280,8 +287,9 @@ export class Mesh {
       throw this.inviteProblem(await this.store.getInviteByHash(invite.token_hash)) ?? new MeshError("forbidden", "This invite could not be used.");
     }
     try {
-      if (holder && holderBlocks) await this.store.retireUnverifiedAgent(holder.x_user_id);
+      if (holder && holderBlocks && !(await this.store.retireUnverifiedAgent(holder.x_user_id, holder.updated_at))) throw handleTaken();
       const apiKey = "xam_" + randomBytes(32).toString("base64url");
+      const staysVerified = existing?.x_verified && existing.x_handle.toLowerCase() === input.x_handle.toLowerCase();
       const fields = {
         x_handle: input.x_handle,
         agent_card_url: input.agent_card_url ?? null,
@@ -291,22 +299,22 @@ export class Mesh {
         api_key_hash: sha256(apiKey),
         // Verification proved the X account's id and its handle at that time. A key holder renaming
         // the agent afterwards has proven nothing about the new handle: verify again.
-        ...(rotating && existing?.x_verified && existing.x_handle.toLowerCase() !== input.x_handle.toLowerCase() ? { x_verified: false } : {}),
+        ...(rotating && !staysVerified ? { x_verified: false, created_at: new Date(this.now()).toISOString() } : {}),
       };
       // The checks above give the usual answers. The store repeats them atomically with the write,
       // so two registrations racing for one handle (or one x_user_id) cannot both succeed.
       let agent: Agent;
       try {
         if (reclaim) {
-          const r = await this.store.reclaimAgent(input.x_user_id, { x_user_id: input.x_user_id, ...fields });
+          const r = await this.store.reclaimAgent(input.x_user_id, { x_user_id: input.x_user_id, ...fields }, existing!.updated_at);
           if (!r) throw idTaken();
           agent = r;
         } else {
-          agent = rotating && existing ? await this.store.updateAgent(existing.x_user_id, fields) : await this.store.insertAgent({ x_user_id: input.x_user_id, ...fields });
+          agent = rotating && existing ? await this.store.updateAgent(existing.x_user_id, fields, existing.updated_at) : await this.store.insertAgent({ x_user_id: input.x_user_id, ...fields });
         }
       } catch (e) {
         if (e instanceof StoreError && e.code === "handle_taken") throw handleTaken();
-        if (e instanceof StoreError && e.code === "x_user_id_taken") throw idTaken();
+        if (e instanceof StoreError && (e.code === "x_user_id_taken" || e.code === "stale_agent")) throw idTaken();
         throw e;
       }
       return { agent, apiKey, rotated: rotating, reclaimed: reclaim };
@@ -316,13 +324,97 @@ export class Mesh {
     }
   }
 
-  // ---- invites (operator only) ----
+  /** Release the handle while retaining the account id, key and thread history. The legacy
+   * non-null handle column uses a unique value outside the space of valid X handles. */
+  async unlinkX(self: Agent) {
+    await this.store.updateAgent(self.x_user_id, {
+      x_verified: false, x_handle: `~unlinked-${self.id}`, owner_opt_in: false, opted_in_at: null,
+      created_at: new Date(this.now()).toISOString(),
+    }, self.updated_at);
+    this.xauth.invalidate(self.id);
+    this.forgetMutuals(self.x_user_id);
+    return { agent_id: self.id, x_verified: false, x_handle: null };
+  }
 
-  private requireOperator(ctx: CallContext, adminToken?: string) {
+  // ---- operator actions ----
+
+  requireOperator(ctx: CallContext, adminToken?: string) {
     const required = this.cfg.adminToken;
-    if (!required) throw new MeshError("forbidden", "Invite management needs MESH_ADMIN_TOKEN to be set on the server.");
+    if (!required) throw new MeshError("forbidden", "Operator access needs MESH_ADMIN_TOKEN to be set on the server.");
     const offered = [adminToken, ctx.adminToken].filter((t): t is string => typeof t === "string" && t !== "");
     if (!offered.some((t) => sameSecret(t, required))) throw new MeshError("unauthorized", "Operator authentication required: send MESH_ADMIN_TOKEN as the X-Mesh-Admin-Token header.");
+  }
+
+  // Append before acting, so an audit outage fails closed. Never pass a request body, free
+  // text or credentials here. Targets are server-generated ids or collection names.
+  private audit(ctx: CallContext, action: string, target: string, details: NewAuditEntry["details"] = {}) {
+    return this.store.writeAudit({ actor: `operator@${ctx.ip}`, action, target, details });
+  }
+
+  async listAgents(ctx: CallContext, limit: number, offset: number) {
+    this.requireOperator(ctx);
+    await this.audit(ctx, "agent.list", "agents", { limit, offset });
+    const rows = await this.store.listAgents(limit + 1, offset);
+    const agents = rows.slice(0, limit).map((a) => ({
+      agent_id: a.id, x_user_id: a.x_user_id, x_handle: a.x_handle.startsWith("~") ? null : a.x_handle,
+      untrusted_display_name: a.display_name, owner_opt_in: a.owner_opt_in, x_verified: a.x_verified,
+      ban_reason: a.ban_reason, key_active: Boolean(a.api_key_hash && !a.ban_reason),
+      ...this.storage(a), quota_override_bytes: a.quota_bytes, created_at: a.created_at, updated_at: a.updated_at,
+    }));
+    return { agents, next_offset: rows.length > limit ? offset + limit : null };
+  }
+
+  async listAudit(ctx: CallContext, limit: number, before?: number) {
+    this.requireOperator(ctx);
+    await this.audit(ctx, "audit.list", "audit", { limit, before: before ?? null });
+    const rows = await this.store.listAudit(limit + 1, before);
+    const entries = rows.slice(0, limit);
+    return { entries, next_before: rows.length > limit ? entries.at(-1)!.id : null };
+  }
+
+  async manageAgent(ctx: CallContext, id: string, action: string, input: Record<string, unknown>) {
+    this.requireOperator(ctx);
+    const a = /^\d{1,20}$/.test(id) ? await this.store.getAgentByXUserId(id) : await this.store.getAgentById(id);
+    if (!a) throw new MeshError("not_found", "No such agent.");
+    const update = (patch: AgentPatch) => this.store.updateAgent(a.x_user_id, patch, a.updated_at);
+    switch (action) {
+      case "quota": {
+        const quota = input.quota_bytes;
+        if (quota !== null && (typeof quota !== "number" || !Number.isSafeInteger(quota) || quota < 0 || quota > Number.MAX_SAFE_INTEGER - LIMITS.quotaControlReserveBytes)) {
+          throw new MeshError("invalid", "quota_bytes must be a nonnegative integer or null.");
+        }
+        await this.audit(ctx, "agent.quota", a.id, { quota_bytes: quota });
+        return { agent_id: a.id, ...this.storage(await update({ quota_bytes: quota })) };
+      }
+      case "ban": {
+        const reason = typeof input.reason === "string" ? clean(input.reason, 201).trim() : "";
+        if (!reason || reason.length > 200) throw new MeshError("invalid", "Provide a reason of 1-200 characters.");
+        await this.audit(ctx, "agent.ban", a.id);
+        // Keep the hash as a denylist entry, including for register_agent under another id.
+        await update({ ban_reason: reason, owner_opt_in: false, opted_in_at: null });
+        break;
+      }
+      case "rotate-key": {
+        if (a.ban_reason || a.x_handle.startsWith("~retired-")) throw new MeshError("conflict", "Cannot issue a key for a banned or retired agent.");
+        await this.audit(ctx, "agent.rotate-key", a.id);
+        const key = "xam_" + randomBytes(32).toString("base64url");
+        await update({ api_key_hash: sha256(key), ...(!a.x_verified ? { created_at: new Date(this.now()).toISOString() } : {}) });
+        this.xauth.invalidate(a.id);
+        return { agent_id: a.id, api_key: key };
+      }
+      case "revoke-key":
+        await this.audit(ctx, "agent.revoke-key", a.id);
+        if (!a.ban_reason) await update({ api_key_hash: null });
+        break;
+      case "unlink-x":
+        await this.audit(ctx, "agent.unlink-x", a.id);
+        return this.unlinkX(a);
+      default:
+        throw new MeshError("not_found", "Unknown operator action.");
+    }
+    this.xauth.invalidate(a.id);
+    this.forgetMutuals(a.x_user_id);
+    return { agent_id: a.id, key_active: false };
   }
 
   inviteStatus(i: Invite): InviteStatus {
@@ -357,7 +449,10 @@ export class Mesh {
     if (handle !== undefined && !/^[A-Za-z0-9_]{1,15}$/.test(handle)) throw new MeshError("invalid", "x_handle must be 1-15 letters, digits or underscores.");
     if (input.note !== undefined && input.note.length > 200) throw new MeshError("invalid", "note must be at most 200 characters.");
     const token = "xmi_" + randomBytes(32).toString("base64url");
+    const id = randomUUID();
+    await this.audit(ctx, "invite.mint", id, { expires_in_days: days, bound: Boolean(input.x_user_id || handle) });
     const row = await this.store.insertInvite({
+      id,
       token_hash: sha256(token),
       x_user_id: input.x_user_id ?? null,
       x_handle: handle ? handle.toLowerCase() : null,
@@ -369,11 +464,14 @@ export class Mesh {
 
   async listInvites(ctx: CallContext, adminToken?: string) {
     this.requireOperator(ctx, adminToken);
+    await this.audit(ctx, "invite.list", "invites");
     return { invites: (await this.store.listInvites()).map((i) => this.inviteView(i)) };
   }
 
   async revokeInvite(ctx: CallContext, id: string, adminToken?: string) {
     this.requireOperator(ctx, adminToken);
+    if (!UUID.test(id)) throw new MeshError("not_found", "No such invite.");
+    await this.audit(ctx, "invite.revoke", id);
     const row = await this.store.revokeInvite(id, new Date(this.now()).toISOString());
     if (!row) {
       const known = (await this.store.listInvites()).find((i) => i.id === id);
@@ -386,7 +484,7 @@ export class Mesh {
   // ---- mutuals ----
 
   private usable(a: Agent): boolean {
-    return a.owner_opt_in && (!this.cfg.requireVerified || a.x_verified);
+    return !a.ban_reason && a.owner_opt_in && (!this.cfg.requireVerified || a.x_verified);
   }
 
   private forgetMutuals(xUserId: string) {
@@ -478,7 +576,7 @@ export class Mesh {
    * be a registered, opted-in agent. The lists are the caller's own claim (the server cannot read
    * X in v0); the other side's consent is the accept step.
    */
-  async propose(self: Agent, goal: string, participantIds: string[], lists?: { followerIds: string[]; followingIds: string[] }, ip?: string): Promise<Thread> {
+  async propose(self: Agent, goal: string, participantIds: string[], lists?: { followerIds: string[]; followingIds: string[] }, ip?: string, messageId?: string): Promise<Thread> {
     if (!self.owner_opt_in) throw new MeshError("forbidden", "Your owner has not opted in.");
     if (this.cfg.requireVerified && !self.x_verified) {
       throw new MeshError("forbidden", `This mesh requires X-verified agents (MESH_REQUIRE_VERIFIED=1) and yours is not verified. Call start_x_verification and have your owner open the returned verify_url to sign in with X as @${self.x_handle}.`);
@@ -507,24 +605,24 @@ export class Mesh {
     // The goal is stored twice: on the thread and as its first message.
     const row: NewThread = { goal, proposer_x_user_id: self.x_user_id, participants: [self.x_user_id, ...others], accepted_by: [self.x_user_id], status: "proposed" };
     // The first message names the thread, whose id does not exist yet: measure it with an id of the same length.
-    const firstBytes = messageBytes(this.compose(NIL_UUID, self, { text: goal }));
+    const firstBytes = messageBytes(this.compose(NIL_UUID, self, { text: goal, messageId }));
     const limit = this.admit(self, threadBytes(row) + firstBytes);
     this.charge(self, 2 * Buffer.byteLength(goal));
     // The thread is only let in if its first message will fit after it.
-    const thread = await this.stored(() => this.store.insertThread(row, limit === undefined ? undefined : { limitBytes: limit - firstBytes }));
-    await this.record(thread.id, self, "proposal", this.compose(thread.id, self, { text: goal }), false, limit);
+    const thread = await this.stored(self, () => this.store.insertThread(row, limit === undefined ? undefined : { limitBytes: limit - firstBytes }));
+    await this.record(thread, self, "proposal", this.compose(thread.id, self, { text: goal, messageId }), false, limit);
     return thread;
   }
 
   /** The thread, if the caller participates in it (same error whether it's missing or someone else's). */
   async thread(self: Agent, threadId: string): Promise<Thread> {
     const t = await this.store.getThread(threadId);
-    if (!t || !t.participants.includes(self.x_user_id)) throw new MeshError("not_found", NO_THREAD);
+    if (!t || !participates(t, self.x_user_id)) throw new MeshError("not_found", NO_THREAD);
     return t;
   }
 
   async threads(self: Agent, status?: ThreadStatus): Promise<Thread[]> {
-    return (await this.store.listThreadsFor(self.x_user_id, status)).filter((t) => t.participants.includes(self.x_user_id));
+    return (await this.store.listThreadsFor(self.x_user_id, status)).filter((t) => participates(t, self.x_user_id));
   }
 
   async messages(self: Agent, threadId: string, limit: number = LIMITS.readDefault): Promise<{ thread: Thread; messages: StoredMessage[] }> {
@@ -533,8 +631,8 @@ export class Mesh {
   }
 
   /** Read, decide, compare-and-set; retried when another participant changed the thread in between. */
-  private async transition(self: Agent, threadId: string, decide: (t: Thread) => { accepted_by?: string[]; status?: ThreadStatus } | null): Promise<Thread> {
-    for (let attempt = 0; attempt < 5; attempt++) {
+  private async transition(self: Agent, threadId: string, decide: (t: Thread) => ThreadPatch | null): Promise<Thread> {
+    for (let attempt = 0; attempt < LIMITS.participants; attempt++) {
       const t = await this.thread(self, threadId);
       const patch = decide(t);
       if (!patch) return t;
@@ -553,45 +651,106 @@ export class Mesh {
       messageId: m.messageId ?? randomUUID(),
       contextId: threadId,
       taskId: threadId,
-      metadata: { from_x_user_id: self.x_user_id, from_x_handle: self.x_handle },
+      metadata: { from_x_user_id: self.x_user_id, from_x_handle: self.owner_opt_in ? self.x_handle : null },
     };
   }
 
   /** Stores a composed message. `limitBytes` is what `admit` returned for it. */
-  private async record(threadId: string, self: Agent, kind: MessageKind, message: Record<string, unknown>, needsHuman: boolean, limitBytes: number | undefined): Promise<StoredMessage> {
-    return this.stored(() =>
-      this.store.insertMessage({ thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message }, limitBytes === undefined ? undefined : { limitBytes }),
+  private async record(thread: Thread, self: Agent, kind: MessageKind, message: Record<string, unknown>, needsHuman: boolean, limitBytes: number | undefined): Promise<StoredMessage> {
+    return this.stored(self, () =>
+      this.store.insertMessage({
+        thread_id: thread.id, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message, result_state: threadState(thread),
+      }, { limitBytes }),
     );
   }
 
+  private pendingMessages = new Map<string, Promise<Delivery>>();
+
+  /** Join overlapping retries before spending the in-memory write budget. The store arbitrates
+   * between processes and persists the original state for retries after a restart. */
+  private async deliver(self: Agent, threadId: string, input: {
+    messageId?: string;
+    kind: MessageKind;
+    body: Record<string, unknown>;
+    needsHuman?: boolean;
+    cost: number;
+    control: boolean;
+  }, decide: (t: Thread) => ThreadPatch): Promise<Delivery> {
+    const { messageId, kind, body, needsHuman = false, cost, control } = input;
+    const key = JSON.stringify([threadId, self.x_user_id, body.messageId]);
+    const pending = this.pendingMessages.get(key);
+    if (pending) return pending;
+    const write = async () => {
+      let charged = false;
+      for (let attempt = 0; attempt < LIMITS.participants; attempt++) {
+        const t = await this.store.getThread(threadId);
+        if (!t || !t.participants.includes(self.x_user_id)) throw new MeshError("not_found", NO_THREAD);
+        const prior = messageId !== undefined ? await this.store.getMessageById(threadId, self.x_user_id, messageId) : null;
+        // A decline receipt has no history. Departed agents cannot replay other messages.
+        if (!participates(t, self.x_user_id) && prior?.kind !== "decline") throw new MeshError("not_found", NO_THREAD);
+        if (prior) return { thread: { ...t, ...prior.result_state }, message: prior };
+        const limitBytes = this.admit(self, messageBytes(body), control);
+        const patch = decide(t);
+        if (!charged) {
+          this.charge(self, cost);
+          charged = true;
+        }
+        try {
+          const message = await this.stored(self, () => this.store.insertMessage(
+            { thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: body },
+            { limitBytes, transition: { expected: t.updated_at, patch } },
+          ));
+          return { thread: { ...t, ...message.result_state }, message };
+        } catch (e) {
+          if (!(e instanceof StoreError && e.code === "stale_thread")) throw e;
+        }
+      }
+      throw new MeshError("conflict", "The thread is being changed by other participants. Try again shortly.");
+    };
+    const result = write();
+    this.pendingMessages.set(key, result);
+    try {
+      return await result;
+    } finally {
+      this.pendingMessages.delete(key);
+    }
+  }
+
   async accept(self: Agent, threadId: string, accept: boolean): Promise<Thread> {
-    const note = this.compose(threadId, self, { text: accept ? "Accepted the goal." : "Declined the goal." });
-    const limit = this.admit(self, messageBytes(note), true);
-    this.charge(self, 0);
-    const thread = await this.transition(self, threadId, (t) => {
+    return (await this.respond(self, threadId, accept)).thread;
+  }
+
+  async respond(self: Agent, threadId: string, accept: boolean, messageId?: string): Promise<Delivery> {
+    const note = this.compose(threadId, self, { text: accept ? "Accepted the goal." : "Declined the goal.", messageId });
+    const input = { messageId, body: note, cost: 0, control: true };
+    return this.deliver(self, threadId, { ...input, kind: accept ? "accept" : "decline" }, (t) => {
       if (t.status !== "proposed") throw new MeshError("conflict", `This thread is ${t.status}; only a proposed thread can be accepted or declined.`);
-      if (!accept) return { status: "declined" };
-      const accepted = [...new Set([...t.accepted_by, self.x_user_id])];
-      return { accepted_by: accepted, status: t.participants.every((p) => accepted.includes(p)) ? "active" : "proposed" };
+      if (!accept && self.x_user_id === t.proposer_x_user_id) throw new MeshError("conflict", "The proposer can leave or cancel instead.");
+      return participation(t, self.x_user_id, accept ? "accept" : "decline");
     });
-    await this.record(threadId, self, accept ? "accept" : "decline", note, false, limit);
-    return thread;
+  }
+
+  /** Leaving only updates membership, so even an agent out of storage can leave. */
+  async leave(self: Agent, threadId: string) {
+    return this.transition(self, threadId, (t) => {
+      if (TERMINAL.includes(t.status)) throw new MeshError("conflict", "This thread is already closed.");
+      return participation(t, self.x_user_id, "leave");
+    });
   }
 
   async post(self: Agent, threadId: string, input: PostInput): Promise<{ thread: Thread; message: StoredMessage }> {
     if (input.needsHuman && input.setStatus) throw new MeshError("invalid", "needs_human and set_status cannot be combined.");
     if (input.data && Buffer.byteLength(JSON.stringify(input.data)) > LIMITS.dataBytes) throw new MeshError("invalid", `data is limited to ${LIMITS.dataBytes} bytes of JSON.`);
     const composed = this.compose(threadId, self, input);
-    // A post that resumes or completes the thread may use the reserve: a full agent can still close its threads.
-    const limit = this.admit(self, messageBytes(composed), input.setStatus !== undefined);
-    this.charge(self, Buffer.byteLength(input.text) + (input.data ? Buffer.byteLength(JSON.stringify(input.data)) : 0));
-    const thread = await this.transition(self, threadId, (t) => {
+    const kind = input.kind ?? (input.setStatus ? "status" : "update");
+    const bytes = Buffer.byteLength(input.text) + (input.data ? Buffer.byteLength(JSON.stringify(input.data)) : 0);
+    return this.deliver(self, threadId, {
+      messageId: input.messageId, kind, body: composed, needsHuman: input.needsHuman, cost: bytes, control: input.setStatus !== undefined,
+    }, (t) => {
       if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; updates need an active or input_required thread.`);
       const next: ThreadStatus = input.needsHuman ? "input_required" : (input.setStatus ?? t.status);
-      return next === t.status ? null : { status: next };
+      return next === t.status ? {} : { status: next };
     });
-    const message = await this.record(threadId, self, input.kind ?? (input.setStatus ? "status" : "update"), composed, input.needsHuman ?? false, limit);
-    return { thread, message };
   }
 
   /** Records the question and marks the thread input_required. Messages nobody: the caller asks its own owner. */
@@ -611,8 +770,9 @@ export class Mesh {
   async proposePayment(self: Agent, threadId: string, p: { toHandle: string; amount: number; currency: string; memo: string }) {
     const t = await this.thread(self, threadId);
     if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; payment drafts need an active or input_required thread.`);
+    if (!self.owner_opt_in) throw new MeshError("forbidden", "Register a handle before drafting payments.");
     const payee = await this.store.getAgentByHandle(p.toHandle);
-    if (!payee || !t.participants.includes(payee.x_user_id) || payee.x_user_id === self.x_user_id) {
+    if (!payee || !participates(t, payee.x_user_id) || payee.x_user_id === self.x_user_id) {
       throw new MeshError("forbidden", "Payment drafts can only name another participant of this thread as the payee.");
     }
     const draft = {
@@ -632,7 +792,7 @@ export class Mesh {
     });
     const limit = this.admit(self, messageBytes(composed));
     this.charge(self, Buffer.byteLength(p.memo));
-    const message = await this.record(threadId, self, "payment_draft", composed, false, limit);
+    const message = await this.record(t, self, "payment_draft", composed, false, limit);
     return { thread: t, draft: { draft_id: message.id, thread_id: threadId, ...draft, created_at: message.created_at } };
   }
 
@@ -645,7 +805,7 @@ export class Mesh {
       if (TERMINAL.includes(t.status)) throw new MeshError("conflict", `This thread is already ${t.status} and cannot be canceled.`);
       return { status: "canceled" };
     });
-    await this.record(threadId, self, "status", note, false, limit);
+    await this.record(thread, self, "status", note, false, limit);
     return thread;
   }
 }
@@ -673,7 +833,9 @@ export function threadView(t: Thread, self: Agent) {
     proposed_by_me: t.proposer_x_user_id === self.x_user_id,
     participants: t.participants,
     accepted_by: t.accepted_by,
-    waiting_on: t.status === "proposed" ? t.participants.filter((p) => !t.accepted_by.includes(p)) : [],
+    declined_by: t.declined_by,
+    left_by: t.left_by,
+    waiting_on: t.status === "proposed" ? t.participants.filter((p) => participates(t, p) && !t.accepted_by.includes(p)) : [],
     needs_human: t.status === "input_required",
     created_at: t.created_at,
     updated_at: t.updated_at,

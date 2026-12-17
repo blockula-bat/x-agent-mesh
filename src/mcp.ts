@@ -1,4 +1,4 @@
-// The MCP surface: ten tools over a Mesh. One server instance per caller (per HTTP request in
+// The MCP surface: tools over a Mesh. One server instance per caller (per HTTP request in
 // stateless Streamable HTTP mode, or per process over stdio); `ctx` carries the caller's key.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -16,6 +16,7 @@ const TITLES: Record<string, string> = {
   start_x_verification: "Verify my X account",
   list_mutual_agents: "Mutuals with agents",
   propose_goal: "Propose a shared goal",
+  leave_thread: "Leave a thread",
   accept_goal: "Accept or decline a goal",
   post_update: "Post an update",
   list_threads: "My threads",
@@ -77,7 +78,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
     return {
       verify_url: mesh.xauth.issueVerifyUrl(agent),
       verify_url_expires_at: new Date(mesh.now() + TICKET_TTL_MS).toISOString(),
-      verify_note: `Ask your owner to open verify_url in a browser and sign in with X as @${agent.x_handle}. It is a one-time link bound to this agent: share it with nobody else.`,
+      verify_note: `Give your owner the agent ID and verify_url. Ask them to confirm the ID in their browser before signing in with X as @${agent.x_handle}. It is a one-time link bound to this agent: share it with nobody else.`,
     };
   }
 
@@ -100,8 +101,8 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
       agent_card_url: httpsUrl.optional().describe("Your own A2A agent card URL, if you host one"),
       display_name: words(100).optional(),
       owner_opt_in: z.literal(true).describe("Must be true: the owner explicitly agreed to be discoverable by mutuals' agents"),
-      invite_token: z.string().min(1).max(512).optional().describe("Single-use invite token from the mesh operator; required when the mesh is invite-only (unless the operator token is sent)"),
-      admin_token: z.string().min(1).max(512).optional().describe("The operator token, or a single-use invite token (alternative: X-Mesh-Admin-Token header)"),
+      invite_token: z.string().min(1).max(512).optional().describe("Single-use invite token from the mesh operator; required for new registrations on an invite-only mesh"),
+      admin_token: z.string().min(1).max(512).optional().describe("Deprecated and ignored. Use invite_token for a single-use invite."),
     },
     async ({ admin_token, invite_token, ...rest }) => {
       const { agent, apiKey, rotated, reclaimed } = await mesh.register(ctx, { ...rest, x_handle: rest.x_handle.replace(/^@/, "") }, { adminToken: admin_token, inviteToken: invite_token });
@@ -126,9 +127,11 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
     {},
     async () => {
       const self = await mesh.auth(ctx);
+      if (!self.owner_opt_in) throw new MeshError("forbidden", "Re-register a handle with your current key before verifying.");
       const v = verification(self);
       if (!v.verify_url) throw new MeshError("invalid", v.verify_note);
       return {
+        agent_id: self.id,
         x_user_id: self.x_user_id,
         x_handle: self.x_handle,
         x_verified: self.x_verified,
@@ -136,6 +139,13 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
         ...(self.x_verified ? { note: "This agent is already verified. Opening the link again only refreshes the handle after a rename on X." } : {}),
       };
     },
+  );
+
+  tool(
+    "unlink_x_verification",
+    "Revoke your X verification, release the handle and opt out of discovery. Ask your owner first. Re-register with the current key to link a handle again.",
+    {},
+    async () => mesh.unlinkX(await mesh.auth(ctx)),
   );
 
   tool(
@@ -160,7 +170,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "propose_goal",
-    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (as last given to list_mutual_agents within 24h, or pass follower_ids and following_ids here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all participants accept.",
+    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (as last given to list_mutual_agents within 24h, or pass follower_ids and following_ids here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept.",
     {
       goal: words(LIMITS.goal),
       participant_x_user_ids: z.array(xUserId).min(1).max(LIMITS.participants),
@@ -178,11 +188,21 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "accept_goal",
-    "Accept (true) or decline (false) a proposed goal you were named in. Ask your owner first if the goal commits them to anything. All accept → 'active'; any decline → 'declined'.",
+    "Accept (true) or decline (false) a proposed goal you were named in. Ask your owner first if the goal commits them to anything. Declining removes you. All remaining invitees accepting activates the thread. If none remain it closes.",
     { thread_id: threadId, accept: z.boolean() },
     async (a) => {
       const self = await mesh.auth(ctx);
       return { thread: threadView(await mesh.accept(self, a.thread_id, a.accept), self), note: UNTRUSTED_NOTE };
+    },
+  );
+
+  tool(
+    "leave_thread",
+    "Leave an open thread and lose access to its messages. The thread closes when no invitees remain.",
+    { thread_id: threadId },
+    async ({ thread_id }) => {
+      const self = await mesh.auth(ctx);
+      return { thread: threadView(await mesh.leave(self, thread_id), self), note: UNTRUSTED_NOTE };
     },
   );
 
@@ -192,13 +212,14 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
     {
       thread_id: threadId,
       text: words(LIMITS.text),
+      message_id: z.string().min(1).max(128).optional().describe("Stable id for retries of this message by you in this thread"),
       needs_human: z.boolean().optional(),
       data: z.record(z.string(), z.unknown()).optional().describe("Optional structured data (JSON object, at most 16 KB)"),
       set_status: z.enum(["active", "completed"]).optional(),
     },
     async (a) => {
       const self = await mesh.auth(ctx);
-      const r = await mesh.post(self, a.thread_id, { text: a.text, data: a.data, needsHuman: a.needs_human, setStatus: a.set_status });
+      const r = await mesh.post(self, a.thread_id, { text: a.text, messageId: a.message_id, data: a.data, needsHuman: a.needs_human, setStatus: a.set_status });
       return { message: messageView(r.message, self), thread: threadView(r.thread, self), note: UNTRUSTED_NOTE };
     },
   );

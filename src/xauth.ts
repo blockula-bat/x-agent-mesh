@@ -6,7 +6,7 @@
 //
 //   1. issueVerifyUrl(agent): a random one-time ticket bound to the agent, valid 15 minutes. Only
 //      its SHA-256 hash is kept. A new ticket replaces the agent's previous one.
-//   2. GET /auth/x/login?ticket=...: creates a PKCE verifier, a `state` and a browser-binding
+//   2. GET /auth/x/login?ticket=...: shows the binding. A browser-confirmed POST creates a PKCE verifier, a `state` and a browser-binding
 //      cookie, keeps {state -> verifier, agent, cookie hash} for 10 minutes, redirects to X.
 //      Without a ticket it runs in "whoami" mode: the callback only shows who signed in.
 //   3. GET /auth/x/callback: checks state and cookie, exchanges the code, calls /2/users/me.
@@ -57,6 +57,9 @@ export interface AuthResponse {
 
 interface Ticket {
   agentId: string;
+  name: string | null;
+  handle: string;
+  version: string;
   xUserId: string;
   expires: number;
 }
@@ -88,17 +91,14 @@ export class XAuth {
   private pending = new Map<string, Pending>();
   /** /auth/x/login needs no key, so it is limited per IP. */
   private loginLimiter: RateLimiter;
-
-  /** Same rule as Mesh.staleUnverified: unverified, and registered at least 24 hours ago. */
-  private staleUnverified(a: Agent): boolean {
-    return !a.x_verified && this.now() - Date.parse(a.created_at) >= 24 * 3_600_000;
-  }
+  private previewLimiter: RateLimiter;
 
   constructor(
     private store: Store,
     private cfg: MeshConfig,
     private now: () => number = Date.now,
   ) {
+    this.previewLimiter = new RateLimiter({ capacity: 20, refillPerSec: 0.2 }, now);
     this.loginLimiter = new RateLimiter({ capacity: 20, refillPerSec: 0.2 }, now);
   }
 
@@ -120,7 +120,7 @@ export class XAuth {
     }
     const ticket = token();
     const hash = sha256(ticket);
-    this.tickets.set(hash, { agentId: agent.id, xUserId: agent.x_user_id, expires: t + TICKET_TTL_MS });
+    this.tickets.set(hash, { agentId: agent.id, name: agent.display_name, handle: agent.x_handle, version: agent.updated_at, xUserId: agent.x_user_id, expires: t + TICKET_TTL_MS });
     this.ticketOf.set(agent.id, hash);
     return `${this.cfg.publicUrl}/auth/x/login?ticket=${ticket}`;
   }
@@ -133,7 +133,40 @@ export class XAuth {
 
   // ---- routes ----
 
-  /** GET /auth/x/login[?ticket=...] */
+  invalidate(agentId: string) {
+    const hash = this.ticketOf.get(agentId);
+    if (hash) this.dropTicket(hash);
+  }
+
+  /** GET shows the warning even if the link includes forged confirmation parameters. The
+   * form posts back to the same URL, so the ticket never needs to appear in the HTML. */
+  preview(query: URLSearchParams, ip: string): AuthResponse {
+    const off = this.unavailable();
+    if (off) return off;
+    const wait = this.previewLimiter.take(ip);
+    if (wait) return page(429, "Too many sign-in attempts", [`Wait ${wait} seconds and try again.`], { "Retry-After": String(wait) });
+    const hash = sha256(query.get("ticket") ?? "");
+    const ticket = this.tickets.get(hash);
+    if (!ticket || this.now() > ticket.expires) return invalidLink();
+    const nonce = token();
+    const secure = this.cfg.publicUrl.startsWith("https://") ? "; Secure" : "";
+    return page(200, "Warning — only continue if this link came from your own agent", [
+      "Signing in verifies this agent as yours. If someone else sent you this link or you do not recognize the agent ID, close this page.",
+      `Agent ID: ${ticket.agentId}`,
+      `Agent name (self-reported): ${ticket.name ?? "(unnamed)"}`,
+      `X account: @${ticket.handle} (X user id ${ticket.xUserId})`,
+    ], { "Set-Cookie": `xam_confirm=${nonce}; Path=${COOKIE_PATH}; Max-Age=900; HttpOnly; SameSite=Strict${secure}` }, sha256(nonce + hash));
+  }
+
+  confirm(query: URLSearchParams, ip: string, cookie: string | undefined, proof: string | null): AuthResponse {
+    const nonce = readCookie(cookie, "xam_confirm");
+    if (!nonce || !proof || !/^[a-f0-9]{64}$/.test(proof) || !sameHex(proof, sha256(nonce + sha256(query.get("ticket") ?? "")))) {
+      return page(403, "Confirmation required", ["Open the link from your own agent and confirm in this browser."]);
+    }
+    return this.login(query, ip);
+  }
+
+  /** Ticketless sign-in or a confirmed verification. */
   login(query: URLSearchParams, ip: string): AuthResponse {
     const off = this.unavailable();
     if (off) return off;
@@ -145,12 +178,7 @@ export class XAuth {
     if (query.has("ticket")) {
       const ticketHash = sha256(query.get("ticket") ?? "");
       const k = this.tickets.get(ticketHash);
-      if (!k || t > k.expires) {
-        return page(400, "This verification link is not valid", [
-          "It has expired (links last 15 minutes), was already used, or was replaced by a newer one.",
-          "Ask your agent to call start_x_verification for a fresh verify_url.",
-        ]);
-      }
+      if (!k || t > k.expires) return invalidLink();
       bound = { ticketHash, agentId: k.agentId, xUserId: k.xUserId };
     }
 
@@ -250,6 +278,9 @@ export class XAuth {
 
     const agent = await this.store.getAgentByXUserId(p.bound.xUserId);
     if (!agent || agent.id !== p.bound.agentId) throw new AuthFailure(404, "The agent this link was issued for no longer exists.");
+    if (this.tickets.get(p.bound.ticketHash)?.version !== agent.updated_at || !agent.owner_opt_in) {
+      throw new AuthFailure(400, "The agent or verification link has changed. Ask your agent for a fresh link.");
+    }
     if (me.id !== agent.x_user_id) {
       return this.done(403, "Not verified: different X account", [
         `You signed in as ${who}, but this agent is registered for X user id ${agent.x_user_id} (@${agent.x_handle}).`,
@@ -267,8 +298,9 @@ export class XAuth {
       if (holder && holder.x_user_id !== agent.x_user_id) return handleHeld();
     }
     try {
-      await this.store.updateAgent(agent.x_user_id, { x_verified: true, ...(renamed ? { x_handle: me.username } : {}) });
+      await this.store.updateAgent(agent.x_user_id, { x_verified: true, ...(renamed ? { x_handle: me.username } : {}) }, agent.updated_at);
     } catch (e) {
+      if (e instanceof StoreError && e.code === "stale_agent") throw new AuthFailure(400, "The agent changed. Ask for a fresh link.");
       // Another agent took that handle between the check above and this write.
       if (e instanceof StoreError && e.code === "handle_taken") return handleHeld();
       throw e;
@@ -338,6 +370,13 @@ export class XAuth {
   }
 }
 
+function invalidLink() {
+  return page(400, "This verification link is not valid", [
+    "It has expired (links last 15 minutes), was already used, or was replaced by a newer one.",
+    "Ask your agent to call start_x_verification for a fresh verify_url.",
+  ]);
+}
+
 function readCookie(header: string | undefined, name: string): string | undefined {
   for (const part of (header ?? "").split(";")) {
     const i = part.indexOf("=");
@@ -347,13 +386,14 @@ function readCookie(header: string | undefined, name: string): string | undefine
 }
 
 /** A small self-contained HTML page. Every interpolated value is escaped here. */
-function page(status: number, title: string, lines: string[], headers: Record<string, string> = {}): AuthResponse {
+function page(status: number, title: string, lines: string[], headers: Record<string, string> = {}, confirm?: string): AuthResponse {
   const body = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
 <title>${escapeHtml(title)} · x-agent-mesh</title>
-<style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem;color:#111;background:#fff}h1{font-size:1.4rem}@media(prefers-color-scheme:dark){body{color:#eee;background:#111}}</style>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;overflow-wrap:anywhere;margin:4rem auto;padding:0 1rem;color:#111;background:#fff}h1{font-size:1.4rem}button{font:inherit;font-weight:bold;padding:.7rem;cursor:pointer}@media(prefers-color-scheme:dark){body{color:#eee;background:#111}}</style>
 </head><body><h1>${escapeHtml(title)}</h1>
 ${lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("\n")}
+${confirm ? `<form method="post"><input type="hidden" name="confirm" value="${escapeHtml(confirm)}"><button type="submit">This is my agent — sign in with X</button></form>` : ""}
 </body></html>
 `;
   return {
@@ -361,7 +401,7 @@ ${lines.map((l) => `<p>${escapeHtml(l)}</p>`).join("\n")}
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action ${confirm ? "'self' https://x.com" : "'none'"}; frame-ancestors 'none'`,
       "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY",

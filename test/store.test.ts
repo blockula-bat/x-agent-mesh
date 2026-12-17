@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, statSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -11,6 +11,19 @@ const tmp = mkdtempSync(join(tmpdir(), "x-agent-mesh-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 let files = 0;
 const tmpFile = () => join(tmp, `mesh-${++files}.db`);
+
+it("restricts the database, WAL and shared memory on creation and reopen", () => {
+  const path = tmpFile();
+  const first = new SqliteStore(path);
+  const files = [path, path + "-wal", path + "-shm"];
+  const modes = () => files.map((p) => statSync(p).mode & 0o777);
+  expect(modes()).toEqual([0o600, 0o600, 0o600]);
+  for (const file of files) chmodSync(file, 0o644);
+  const second = new SqliteStore(path);
+  expect(modes()).toEqual([0o600, 0o600, 0o600]);
+  second.close();
+  first.close();
+});
 
 const newAgent = (id: string, handle: string, over: Partial<NewAgent> = {}): NewAgent => ({
   x_user_id: id,
@@ -30,6 +43,23 @@ const STORES: [string, () => Store][] = [
 ];
 
 describe.each(STORES)("Store behaviour: %s", (_name, make) => {
+  it("does not reclaim or retire a registration that rotated after the hold check", async () => {
+    const store = make();
+    const a = await store.insertAgent(newAgent("1", "alice"));
+    await store.updateAgent("1", { created_at: new Date().toISOString(), api_key_hash: "rotated" });
+    expect(await store.reclaimAgent("1", newAgent("1", "other"), a.updated_at)).toBeNull();
+    expect(await store.retireUnverifiedAgent("1", a.updated_at)).toBe(false);
+    expect((await store.getAgentByKeyHash("rotated"))?.id).toBe(a.id);
+  });
+
+  it("rejects a stale key rotation after an operator revoked the key", async () => {
+    const s = make();
+    const a = await s.insertAgent(newAgent("1", "alice"));
+    await s.updateAgent("1", { api_key_hash: null });
+    await expect(s.updateAgent("1", { api_key_hash: "replacement" }, a.updated_at)).rejects.toMatchObject({ code: "stale_agent" });
+    expect((await s.getAgentByXUserId("1"))?.api_key_hash).toBeNull();
+  });
+
   it("stores agents and finds them by id, handle (any case) and key hash", async () => {
     const s = make();
     const a = await s.insertAgent(newAgent("1", "Alice_A", { display_name: "Alice", agent_card_url: "https://a.example/card.json" }));
