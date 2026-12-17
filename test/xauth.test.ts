@@ -1,3 +1,4 @@
+import { login } from "./http-helpers.js";
 import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,14 +61,6 @@ async function setup(over: Partial<MeshConfig> = {}, now?: () => number) {
   /** verify_url points at the public URL; the test server listens elsewhere. */
   const local = (verifyUrl: string) => verifyUrl.replace("https://mesh.test", base);
   return { mesh, base, local };
-}
-
-/** GET /auth/x/login without following the redirect. */
-async function login(url: string) {
-  const res = await realFetch(url, { redirect: "manual" });
-  const location = res.headers.get("location");
-  const setCookie = res.headers.get("set-cookie") ?? "";
-  return { res, setCookie, cookie: setCookie.split(";")[0] ?? "", authorize: location ? new URL(location) : null, location };
 }
 
 async function callback(base: string, params: Record<string, string>, cookie?: string) {
@@ -153,7 +146,7 @@ describe("tickets", () => {
 
     const fresh = await call(s.mesh, a.ctx, "start_x_verification");
     expect(fresh.isError).toBe(false);
-    expect(fresh.body).toMatchObject({ x_user_id: "1", x_handle: "alice", x_verified: false });
+    expect(fresh.body).toMatchObject({ agent_id: a.body.agent_id, x_user_id: "1", x_handle: "alice", x_verified: false });
     expect(fresh.body.verify_url).toMatch(/\/auth\/x\/login\?ticket=[A-Za-z0-9_-]{43}$/);
     expect(fresh.body.verify_url).not.toBe(a.verifyUrl);
     expect((await login(s.local(a.verifyUrl))).res.status).toBe(400); // replaced
@@ -226,7 +219,7 @@ describe("GET /auth/x/login", () => {
     expect(l.location).not.toContain(pending.verifier);
 
     // The cookie binds this browser to the state; only its hash is kept.
-    expect(l.setCookie).toMatch(/^xam_oauth=[A-Za-z0-9_-]{43}; Path=\/auth\/x; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
+    expect(l.setCookie).toMatch(/^__Host-xam_oauth=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
     expect(pending.cookieHash).toBe(createHash("sha256").update(l.cookie.split("=")[1]!).digest("hex"));
     expect(l.res.headers.get("cache-control")).toBe("no-store");
   });
@@ -277,7 +270,7 @@ describe("GET /auth/x/callback", () => {
     expect(c.res.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(c.res.headers.get("cache-control")).toBe("no-store");
     expect(c.res.headers.get("content-security-policy")).toContain("default-src 'none'");
-    expect(c.res.headers.get("set-cookie")).toContain("xam_oauth=; Path=/auth/x; Max-Age=0"); // cleared
+    expect(c.res.headers.get("set-cookie")).toContain("__Host-xam_oauth=; Path=/; Max-Age=0"); // cleared
 
     expect(x.calls.map((k) => k.url)).toEqual(["https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me"]);
     const [tokenCall, meCall] = x.calls as [XCall, XCall];
@@ -336,7 +329,7 @@ describe("GET /auth/x/callback", () => {
     const victim = await login(s.local(a.verifyUrl));
     const other = await login(`${s.base}/auth/x/login`);
     const state = victim.authorize!.searchParams.get("state")!;
-    for (const cookie of [undefined, "xam_oauth=", `xam_oauth=${"A".repeat(43)}`, other.cookie, "unrelated=1"]) {
+    for (const cookie of [undefined, "__Host-xam_oauth=", `__Host-xam_oauth=${"A".repeat(43)}`, other.cookie, "unrelated=1"]) {
       const c = await callback(s.base, { code: "c", state }, cookie);
       expect(c.status, String(cookie)).toBe(400);
       expect(c.html).toContain("not started in this browser");
@@ -520,7 +513,7 @@ describe("MESH_REQUIRE_VERIFIED with X OAuth", () => {
     const l = await login(`${s.base}/auth/x/login`);
     expect((await callback(s.base, { code: "c", state: l.authorize!.searchParams.get("state")! }, l.cookie)).status).toBe(200);
     expect(await s.mesh.store.getAgentByXUserId("1")).toBeNull();
-    const ok = await call(s.mesh, { ip: "a" }, "register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, admin_token: "invite-token" });
+    const ok = await call(s.mesh, { ip: "a" }, "register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true, invite_token: (await s.mesh.mintInvite({ ip: "op", adminToken: "invite-token" }, {})).invite_token });
     expect(ok.body.verify_url).toContain("/auth/x/login?ticket=");
   });
 

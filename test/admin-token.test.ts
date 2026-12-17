@@ -36,29 +36,24 @@ describe("registration gate (MESH_ADMIN_TOKEN)", () => {
     expect(await mesh.store.getAgentByXUserId("1")).toBeNull();
   });
 
-  it("accepts the correct token as the admin_token argument", async () => {
+  it.each(["http", "stdio"])("refuses the operator credential as either argument or %s context", async (ip) => {
     const mesh = newMesh({ adminToken: TOKEN });
-    const r = await call(mesh, { ip: "a" }, "register_agent", { ...args(), admin_token: TOKEN });
-    expect(r.isError).toBe(false);
-    expect(r.body.api_key).toMatch(/^xam_/);
-    expect(JSON.stringify(r.body)).not.toContain(TOKEN);
-    expect((await call(mesh, { ip: "a", apiKey: r.body.api_key }, "list_threads")).isError).toBe(false);
+    for (const extra of [{ admin_token: TOKEN }, { invite_token: TOKEN }, {}]) {
+      const r = await call(mesh, { ip, adminToken: TOKEN }, "register_agent", { ...args(), ...extra });
+      expect(r.body.error).toBe("forbidden");
+      expect(JSON.stringify(r.body)).not.toContain(TOKEN);
+    }
+    expect(await mesh.store.getAgentByXUserId("1")).toBeNull();
   });
 
-  it("accepts the correct token from the call context (header / stdio env)", async () => {
+  it("allows the current key to rotate without an invite", async () => {
     const mesh = newMesh({ adminToken: TOKEN });
-    expect((await call(mesh, { ip: "a", adminToken: TOKEN }, "register_agent", args())).isError).toBe(false);
-    // Either source is enough, even if the other is wrong.
-    expect((await call(mesh, { ip: "a", adminToken: "wrong" }, "register_agent", { ...args("2"), admin_token: TOKEN })).isError).toBe(false);
-  });
-
-  it("also gates key rotation (re-registration)", async () => {
-    const mesh = newMesh({ adminToken: TOKEN });
-    const first = await call(mesh, { ip: "a" }, "register_agent", { ...args(), admin_token: TOKEN });
+    const { invite_token } = await mesh.mintInvite({ ip: "op", adminToken: TOKEN }, {});
+    const first = await call(mesh, { ip: "a" }, "register_agent", { ...args(), invite_token });
     const ctx = { ip: "a", apiKey: first.body.api_key as string };
-    expect((await call(mesh, ctx, "register_agent", args())).body.error).toBe("forbidden");
-    expect((await call(mesh, ctx, "list_threads")).isError).toBe(false); // key not rotated
-    expect((await call(mesh, ctx, "register_agent", { ...args(), admin_token: TOKEN })).body.rotated).toBe(true);
+    expect((await call(mesh, ctx, "list_threads")).isError).toBe(false);
+    expect((await call(mesh, ctx, "register_agent", args())).body.rotated).toBe(true);
+    expect((await call(mesh, ctx, "list_threads")).body.error).toBe("unauthorized");
   });
 
   it("counts failed attempts against the per-IP registration limit", async () => {
@@ -66,10 +61,11 @@ describe("registration gate (MESH_ADMIN_TOKEN)", () => {
     const bad = () => call(mesh, { ip: "9.9.9.9" }, "register_agent", { ...args(), admin_token: "wrong" });
     expect((await bad()).body.error).toBe("forbidden");
     expect((await bad()).body.error).toBe("forbidden");
+    const { invite_token } = await mesh.mintInvite({ ip: "op", adminToken: TOKEN }, {});
     // Bucket is empty: even the correct token is now rate limited from this address.
-    const r = await call(mesh, { ip: "9.9.9.9" }, "register_agent", { ...args(), admin_token: TOKEN });
+    const r = await call(mesh, { ip: "9.9.9.9" }, "register_agent", { ...args(), invite_token });
     expect(r.body.error).toBe("rate_limited");
-    expect((await call(mesh, { ip: "8.8.8.8" }, "register_agent", { ...args(), admin_token: TOKEN })).isError).toBe(false);
+    expect((await call(mesh, { ip: "8.8.8.8" }, "register_agent", { ...args(), invite_token })).isError).toBe(false);
   });
 });
 
@@ -80,7 +76,7 @@ describe("registration gate over HTTP", () => {
     close = undefined;
   });
 
-  it("POST /mcp takes the token from X-Mesh-Admin-Token or the admin_token argument; A2A cannot register", async () => {
+  it("POST /mcp refuses the token from X-Mesh-Admin-Token or the admin_token argument; A2A cannot register", async () => {
     const mesh = newMesh({ adminToken: TOKEN });
     const server = createHttpServer(mesh);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
@@ -98,8 +94,8 @@ describe("registration gate over HTTP", () => {
 
     expect((await reg("1", {})).body.error).toBe("forbidden");
     expect((await reg("1", { "X-Mesh-Admin-Token": "wrong" })).body.error).toBe("forbidden");
-    expect((await reg("1", { "X-Mesh-Admin-Token": TOKEN })).isError).toBe(false);
-    expect((await reg("2", {}, { admin_token: TOKEN })).isError).toBe(false);
+    expect((await reg("1", { "X-Mesh-Admin-Token": TOKEN })).body.error).toBe("forbidden");
+    expect((await reg("2", {}, { admin_token: TOKEN })).body.error).toBe("forbidden");
 
     const health = (await (await fetch(`${base}/healthz`)).json()) as any;
     expect(health.registration).toBe("invite_only");

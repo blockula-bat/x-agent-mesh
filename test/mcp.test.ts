@@ -208,13 +208,14 @@ describe("goal lifecycle", () => {
     expect((await call(mesh, carol.ctx, "list_threads", { status: "proposed" })).body.threads).toEqual([]);
   });
 
-  it("any decline → declined", async () => {
+  it("one decline activates a group once the remaining agents have accepted", async () => {
     const mesh = newMesh();
     const { alice, bob, carol } = await trio(mesh);
     const id = (await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2", "3"] })).body.thread.thread_id;
     await call(mesh, bob.ctx, "accept_goal", { thread_id: id, accept: true });
     const d = await call(mesh, carol.ctx, "accept_goal", { thread_id: id, accept: false });
-    expect(d.body.thread.status).toBe("declined");
+    expect(d.body.thread).toMatchObject({ status: "active", declined_by: ["3"], accepted_by: ["1", "2"], waiting_on: [] });
+    expect((await call(mesh, carol.ctx, "read_thread", { thread_id: id })).body.error).toBe("not_found");
     expect((await call(mesh, bob.ctx, "accept_goal", { thread_id: id, accept: true })).body.error).toBe("conflict");
   });
 
@@ -331,12 +332,12 @@ describe("rate limits", () => {
 });
 
 describe("tool surface", () => {
-  it("lists the ten tools with the right annotations and safety instructions", async () => {
+  it("lists the tools with the right annotations and safety instructions", async () => {
     const mesh = newMesh();
     const c = await client(mesh, { ip: "a" });
     const { tools } = await c.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(
-      ["accept_goal", "escalate_to_human", "list_mutual_agents", "list_threads", "post_update", "propose_goal", "propose_payment", "read_thread", "register_agent", "start_x_verification"],
+      ["accept_goal", "escalate_to_human", "leave_thread", "list_mutual_agents", "list_threads", "post_update", "propose_goal", "propose_payment", "read_thread", "register_agent", "start_x_verification", "unlink_x_verification"],
     );
     for (const t of tools) {
       const reads = ["list_mutual_agents", "list_threads", "read_thread"].includes(t.name);

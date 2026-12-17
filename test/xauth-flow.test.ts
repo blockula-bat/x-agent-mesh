@@ -60,6 +60,60 @@ const ticketsOf = (mesh: Mesh) => (mesh.xauth as any).tickets as Map<string, unk
 const s256 = (v: string) => createHash("sha256").update(v).digest("base64url");
 const tokenCalls = () => x.calls.filter((c) => c.url.endsWith("/oauth2/token"));
 
+describe("verification consent", () => {
+  it("requires a browser-bound confirmation with the escaped name, id and X account before redirecting", async () => {
+    const s = await setup();
+    const r = await call(s.mesh, { ip: "a" }, "register_agent", { x_user_id: "123", x_handle: "alice", owner_opt_in: true, display_name: "<img onerror='oops'> & Agent" });
+    const url = s.local(r.body.verify_url) + "&confirm=1&x_handle=evil";
+    const res = await realFetch(url, { redirect: "manual" });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("location")).toBeNull();
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const html = await res.text();
+    expect(html).toMatch(/<h1>.*only continue.*your own agent/i);
+    expect(html).toContain(r.body.agent_id);
+    expect(html).toContain("@alice");
+    expect(html).toContain("123");
+    expect(html).toContain("&#60;img onerror=&#39;oops&#39;&#62; &#38; Agent");
+    expect(html).not.toMatch(/<img|evil/);
+    expect(html).not.toContain(new URL(url).searchParams.get("ticket")!);
+    expect(pendingOf(s.mesh).size).toBe(0);
+    const confirm = /name="confirm" value="([^"]+)"/.exec(html)![1]!;
+    const setCookie = res.headers.get("set-cookie")!;
+    expect(setCookie).toMatch(/^__Host-xam_confirm=.+; Path=\/; Max-Age=900; HttpOnly; SameSite=Strict; Secure$/);
+    const cookie = setCookie.split(";")[0]!;
+    const submit = (headers: Record<string, string>) => realFetch(url, {
+      method: "POST", redirect: "manual", headers, body: new URLSearchParams({ confirm }),
+    });
+    expect((await submit({ Cookie: cookie.replace("__Host-", "") })).status).toBe(403);
+    expect((await submit({ Cookie: cookie, "Sec-Fetch-Site": "same-site" })).status).toBe(403);
+    const forged = await realFetch(url, { method: "POST", redirect: "manual", body: new URLSearchParams({ confirm }) });
+    expect(forged.status).toBe(403);
+    expect(pendingOf(s.mesh).size).toBe(0);
+    expect((await s.start(url)).status).toBe(302);
+  });
+
+  it("lets only the authenticated owner unlink and invalidates pending callbacks", async () => {
+    const s = await setup();
+    const a = await registered(s.mesh);
+    const first = await s.start(a.verifyUrl);
+    expect((await s.finish({ code: "c", state: first.state }, first.cookie)).status).toBe(200);
+    expect((await call(s.mesh, { ip: "other" }, "unlink_x_verification")).body.error).toBe("unauthorized");
+    const fresh = await call(s.mesh, a.ctx, "start_x_verification");
+    const pending = await s.start(fresh.body.verify_url);
+    expect((await call(s.mesh, a.ctx, "unlink_x_verification")).body).toMatchObject({ x_verified: false, x_handle: null });
+    expect(await s.mesh.store.getAgentByHandle("alice")).toBeNull();
+    expect((await s.finish({ code: "c", state: pending.state }, pending.cookie)).status).toBe(400);
+    expect(await verified(s)).toBe(false);
+    expect((await s.start(fresh.body.verify_url)).status).toBe(400);
+    expect((await call(s.mesh, a.ctx, "start_x_verification")).isError).toBe(true);
+    const rotate = await call(s.mesh, a.ctx, "register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true });
+    expect(rotate.body.rotated).toBe(true);
+    expect(rotate.body.x_verified).toBe(false);
+  });
+});
+
 describe("state, PKCE and the browser cookie", () => {
   it("every sign-in gets its own state, verifier, challenge and cookie", async () => {
     const s = await setup();
@@ -114,13 +168,13 @@ describe("state, PKCE and the browser cookie", () => {
     const wrong = [
       attacker.cookie, // the attacker's own cookie with the victim's state (and the reverse, below)
       whoami.cookie,
-      `xam_oauth=${victim.state}`, // the state is not the cookie
-      `xam_oauth=${createHash("sha256").update(victim.cookie.split("=")[1]!).digest("hex")}`, // nor is the stored hash
-      `xam_oauth=${victim.cookie.split("=")[1]!.slice(0, -1)}`,
-      `xam_oauth=${victim.cookie.split("=")[1]!}x`,
+      `__Host-xam_oauth=${victim.state}`, // the state is not the cookie
+      `__Host-xam_oauth=${createHash("sha256").update(victim.cookie.split("=")[1]!).digest("hex")}`, // nor is the stored hash
+      `__Host-xam_oauth=${victim.cookie.split("=")[1]!.slice(0, -1)}`,
+      `__Host-xam_oauth=${victim.cookie.split("=")[1]!}x`,
       `XAM_OAUTH=${victim.cookie.split("=")[1]!}`, // cookie names are case-sensitive
-      `xam_oauth=wrong; ${victim.cookie}`, // the first cookie of that name counts
-      `xam_oauth2=${victim.cookie.split("=")[1]!}`,
+      `__Host-xam_oauth=wrong; ${victim.cookie}`, // the first cookie of that name counts
+      `__Host-xam_oauth2=${victim.cookie.split("=")[1]!}`,
       "",
     ];
     for (const cookie of wrong) {
@@ -434,19 +488,19 @@ describe("redirects, cookies and headers", () => {
     }
   });
 
-  it("sets a short-lived, HttpOnly, SameSite=Lax, Secure cookie scoped to /auth/x, and clears it when the sign-in ends", async () => {
+  it("sets a short-lived, HttpOnly, SameSite=Lax, Secure host-only cookie, and clears it when the sign-in ends", async () => {
     const s = await setup();
     const a = await registered(s.mesh);
     const b = await registered(s.mesh, "2", "bob");
     const attrs = (setCookie: string) => setCookie.split(";").slice(1).map((p) => p.trim()).sort();
     const l = await s.start(a.verifyUrl);
-    expect(attrs(l.setCookie)).toEqual(["HttpOnly", `Max-Age=${STATE_TTL_MS / 1000}`, "Path=/auth/x", "SameSite=Lax", "Secure"]);
+    expect(attrs(l.setCookie)).toEqual(["HttpOnly", `Max-Age=${STATE_TTL_MS / 1000}`, "Path=/", "SameSite=Lax", "Secure"]);
     expect(l.setCookie).not.toMatch(/Domain=/i); // host-only
     expect(l.res.headers.get("referrer-policy")).toBe("no-referrer"); // the ticket in the URL is not sent on to X
     expect(l.res.headers.get("cache-control")).toBe("no-store");
     expect(l.res.headers.get("strict-transport-security")).toBe("max-age=31536000");
 
-    const cleared = "xam_oauth=; Path=/auth/x; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+    const cleared = "__Host-xam_oauth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
     const ok = await s.finish({ code: "c", state: l.state }, l.cookie);
     expect(ok.res.headers.get("set-cookie")).toBe(cleared);
     // Wrong account (403) and who-am-I (200) end the sign-in too.
@@ -477,7 +531,7 @@ describe("redirects, cookies and headers", () => {
     const ticket = new URL(a.verifyUrl).searchParams.get("ticket")!;
     const l = await s.start(a.verifyUrl);
     const pages = [
-      await s.finish({ code: "c", state: l.state }, "xam_oauth=wrong"),
+      await s.finish({ code: "c", state: l.state }, "__Host-xam_oauth=wrong"),
       await s.finish({ code: "c", state: "unknown" }, l.cookie),
       await s.finish({ code: "c", state: l.state }, l.cookie),
       await s.finish({ code: "c", state: l.state }, l.cookie),
@@ -555,7 +609,7 @@ describe("limits on sign-in starts and on what is kept in memory", () => {
   it("keeps one live verify link per agent and at most 10,000 in all", async () => {
     let t = 1_800_000_000_000;
     const mesh = newMesh({ xOAuth }, () => t);
-    const agent = (i: number): Agent => ({ id: `agent-${i}`, x_user_id: String(i), x_handle: `h${i}`, agent_card_url: null, display_name: null, owner_opt_in: true, opted_in_at: null, x_verified: false, api_key_hash: null, stored_bytes: 0, created_at: "", updated_at: "" });
+    const agent = (i: number): Agent => ({ id: `agent-${i}`, x_user_id: String(i), x_handle: `h${i}`, agent_card_url: null, display_name: null, owner_opt_in: true, opted_in_at: null, x_verified: false, api_key_hash: null, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: "", updated_at: "" });
     for (let i = 0; i < 50; i++) mesh.xauth.issueVerifyUrl(agent(1)); // re-issuing replaces
     expect(ticketsOf(mesh).size).toBe(1);
     const first = mesh.xauth.issueVerifyUrl(agent(2));

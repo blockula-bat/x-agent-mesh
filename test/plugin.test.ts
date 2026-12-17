@@ -58,6 +58,32 @@ describe("plugin files", () => {
     expect(sql).toContain("from anon, authenticated");
   });
 
+  it("denies both public API roles access to registration invites", () => {
+    const sql = read("supabase/migrations/20261216000000_mesh_invites.sql").replace(/--.*$/gm, "");
+    expect(sql).toMatch(/revoke all on public\.mesh_invites from anon, authenticated;/i);
+  });
+
+  it("hardens existing installations too, including the audit sequence and new RPCs", () => {
+    const sql = read("supabase/migrations/20261217000300_mesh_registration_access.sql").replace(/--.*$/gm, "");
+    for (const t of ["mesh_agents", "mesh_threads", "mesh_messages", "mesh_invites", "mesh_admin_audit", "mesh_admin_audit_id_seq"]) {
+      expect(sql).toMatch(new RegExp(`revoke all on [^;]*public\\.${t}\\b[^;]* from public, anon, authenticated;`, "i"));
+    }
+    for (const fn of ["mesh_register", "mesh_create_proposal", "mesh_leave_on_reclaim", "mesh_append_message"]) {
+      expect(sql).toMatch(new RegExp(`revoke all on function public\\.${fn}\\([^)]*\\) from public, anon, authenticated;`, "i"));
+      if (fn !== "mesh_leave_on_reclaim") expect(sql).toMatch(new RegExp(`grant execute on function public\\.${fn}\\([^)]*\\) to service_role;`, "i"));
+    }
+  });
+
+  it("restricts admin records and the atomic message function to the service role", () => {
+    const admin = read("supabase/migrations/20261217000000_mesh_admin.sql").replace(/--.*$/gm, "");
+    expect(admin).toMatch(/alter table public\.mesh_admin_audit enable row level security;/i);
+    expect(admin).toMatch(/revoke all on public\.mesh_admin_audit from anon, authenticated;/i);
+    const sql = read("supabase/migrations/20261217000200_mesh_message_replay.sql").replace(/--.*$/gm, "");
+    expect(sql).toMatch(/revoke all on function public\.mesh_append_message\([^)]+\) from public, anon, authenticated;/i);
+    expect(sql).toMatch(/grant execute on function public\.mesh_append_message\([^)]+\) to service_role;/i);
+    expect(sql).toMatch(/create unique index[^;]+on public\.mesh_messages\s*\(thread_id, from_x_user_id, \(message->>'messageId'\)\)/i);
+  });
+
   it("no source file can move money or post to X", () => {
     // The server has no payment client and no X write path: it imports only the MCP SDK, supabase-js, zod and node
     // builtins, and only xauth.ts calls fetch, to exactly two X endpoints (token exchange and "who am I").

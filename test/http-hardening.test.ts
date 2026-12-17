@@ -70,25 +70,26 @@ describe("client address (MESH_TRUST_PROXY)", () => {
     expect(seenIps(mesh)).toEqual(["1.1.1.1", "2.2.2.2"]);
   });
 
-  it("fly: Fly-Client-IP counts, falling back to the last X-Forwarded-For hop, then the socket", async () => {
+  it("fly: Fly-Client-IP counts, falling back only to the socket", async () => {
     const mesh = newMesh({ ...once, trustProxy: "fly" });
     const base = await serve(mesh);
     expect((await registerFrom(base, "1", { "Fly-Client-IP": "1.1.1.1", "X-Forwarded-For": "7.7.7.7" })).isError).toBe(false);
     expect((await registerFrom(base, "2", { "Fly-Client-IP": "1.1.1.1", "X-Forwarded-For": "6.6.6.6" })).body.error).toBe("rate_limited");
     expect((await registerFrom(base, "2", { "X-Forwarded-For": "5.5.5.5, 4.4.4.4" })).isError).toBe(false);
-    expect((await registerFrom(base, "3", {})).isError).toBe(false);
-    expect(seenIps(mesh)).toEqual(["1.1.1.1", "4.4.4.4", "127.0.0.1"]);
+    expect((await registerFrom(base, "3", {})).body.error).toBe("rate_limited");
+    expect((await registerFrom(base, "3", { "Fly-Client-IP": "invalid", "X-Forwarded-For": "8.8.8.8" })).body.error).toBe("rate_limited");
+    expect(seenIps(mesh)).toEqual(["1.1.1.1", "127.0.0.1"]);
   });
 
   it("never uses header text that is not an IP address as a limiter key", async () => {
     const mesh = newMesh({ trustProxy: "fly" });
     const base = await serve(mesh);
-    const junk = ["not-an-ip", "x".repeat(4000), "1.2.3.4:5678", "1.1.1.1, 2.2.2.2", "' or 1=1 --", "<script>alert(1)</script>"];
+    const junk = ["not-an-ip", "x".repeat(4000), "1.2.3.4:5678", "1.2.3.4%junk", "fe80::1%zone", "1.1.1.1, 2.2.2.2", "' or 1=1 --", "<script>alert(1)</script>"];
     for (const [i, value] of junk.entries()) {
       expect((await registerFrom(base, String(100 + i), { "Fly-Client-IP": value, "X-Forwarded-For": value })).isError, value.slice(0, 20)).toBe(false);
     }
-    // "1.1.1.1, 2.2.2.2" as X-Forwarded-For does have a valid last hop; everything else fell back to the socket.
-    expect(seenIps(mesh).sort()).toEqual(["127.0.0.1", "2.2.2.2"]);
+    // Even a valid last hop in X-Forwarded-For is ignored in Fly mode.
+    expect(seenIps(mesh)).toEqual(["127.0.0.1"]);
     for (const limiter of ["ipLimiter", "authFailLimiter"]) {
       for (const key of ((mesh as any)[limiter].buckets as Map<string, unknown>).keys()) expect(ipKey(key) ?? key).toBe(key);
     }
@@ -106,7 +107,7 @@ describe("client address (MESH_TRUST_PROXY)", () => {
 });
 
 describe("per-IP request limit", () => {
-  it("answers 429 with Retry-After before parsing or authenticating, and leaves /healthz alone", async () => {
+  it("answers 429 with Retry-After before parsing or authenticating, independently of /healthz", async () => {
     let t = 1_800_000_000_000;
     const mesh = newMesh({ httpRate: { capacity: 3, refillPerSec: 0.1 }, trustProxy: "fly" }, () => t);
     const a = await register(mesh, "1", "alice");
@@ -129,7 +130,7 @@ describe("per-IP request limit", () => {
       expect(await res.json()).toMatchObject({ error: "rate_limited", retry_after_seconds: 10 });
     }
 
-    // The health check is never limited (Fly polls it), and other clients are unaffected.
+    // Health checks have a separate budget, and other clients are unaffected.
     for (let i = 0; i < 10; i++) expect((await fetch(`${base}/healthz`, { headers: { "Fly-Client-IP": "1.1.1.1" } })).status).toBe(200);
     expect((await tool(base, "list_threads", {}, from("2.2.2.2"))).status).toBe(200);
     // Refused requests did not touch the per-agent or failed-auth limiters.
@@ -151,7 +152,39 @@ describe("per-IP request limit", () => {
   });
 });
 
+it("limits health checks by client IP independently of the main budget", async () => {
+  let t = 0;
+  const base = await serve(newMesh({ trustProxy: "fly" }, () => t));
+  const check = (ip: string) => fetch(base + "/healthz", { headers: { "Fly-Client-IP": ip } });
+  for (let i = 0; i < 30; i++) expect((await check("1.1.1.1")).status).toBe(200);
+  const limited = await check("1.1.1.1");
+  expect(limited.status).toBe(429);
+  expect(limited.headers.get("Retry-After")).toBe("1");
+  expect((await check("2.2.2.2")).status).toBe(200);
+  t += 1000;
+  expect((await check("1.1.1.1")).status).toBe(200);
+});
+
 describe("request bodies", () => {
+  it("rejects ambiguous duplicate MCP Content-Type headers before decoding JSON", async () => {
+    const base = await serve(newMesh());
+    const reply = await rawRequest(base, [
+      "POST /mcp HTTP/1.1", "Host: localhost", "Content-Type: application/json", "Content-Type: text/plain",
+      "Connection: close", "Content-Length: 1", "", "{",
+    ].join("\r\n"));
+    expect(reply).toMatch(/^HTTP\/1\.1 415/);
+  });
+
+  it("requires application/json on MCP before parsing the body", async () => {
+    const base = await serve(newMesh());
+    for (const type of [undefined, "", "text/plain", "application/other+json", "application/jsonx"]) {
+      const res = await fetch(base + "/mcp", { method: "POST", headers: type === undefined ? {} : { "Content-Type": type }, body: Buffer.from("{") });
+      expect(res.status).toBe(415);
+      expect(((await res.json()) as any).error.code).toBe(-32600);
+    }
+    expect((await tool(base, "list_threads", {}, { headers: { "Content-Type": "application/json; charset=utf-8" } })).status).toBe(200);
+  });
+
   it("refuses a body that declares more than the limit without reading it", async () => {
     const base = await serve(newMesh());
     for (const [path, limit] of [["/mcp", LIMITS.bodyBytes], ["/a2a", LIMITS.a2aBodyBytes]] as const) {
@@ -350,7 +383,7 @@ describe("unexpected failures", () => {
     }
   }
 
-  it("tell the caller only that something failed, on every surface; the detail goes to the log", async () => {
+  it("keeps unexpected errors out of responses and logs on every surface", async () => {
     const store = new BrokenStore();
     const mesh = new Mesh(store, testConfig());
     const a = await register(mesh, "1", "alice");
@@ -374,10 +407,9 @@ describe("unexpected failures", () => {
 
     const everything = JSON.stringify([viaTool.body, viaRegister.body, viaA2a, cardText]);
     for (const leak of ["SQLITE", "/data/mesh.db", "deadbeef", "secret-internal-detail", "at ", ".ts:"]) expect(everything, leak).not.toContain(leak);
-    // The operator still sees it.
-    expect(JSON.stringify(errors.mock.calls.map((c: unknown[]) => c.map(String)))).toContain("secret-internal-detail");
-    // And never the caller's key.
-    expect(JSON.stringify(errors.mock.calls.map((c: unknown[]) => c.map(String)))).not.toContain(a.key);
+    expect(errors.mock.calls).toHaveLength(4);
+    const logged = JSON.stringify(errors.mock.calls.map((c: unknown[]) => c.map(String)));
+    for (const leak of ["deadbeef", "secret-internal-detail", a.key]) expect(logged).not.toContain(leak);
   });
 
   it("a2a proposals with odd shapes are refused as invalid params, never as internal errors", async () => {

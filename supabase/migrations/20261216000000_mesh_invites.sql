@@ -8,3 +8,4 @@ create table if not exists public.mesh_invites (
   expires_at timestamptz not null,
   used_at timestamptz, used_by_x_user_id text, revoked_at timestamptz);
 alter table public.mesh_invites enable row level security;
+revoke all on public.mesh_invites from anon, authenticated;
