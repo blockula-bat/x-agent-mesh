@@ -93,17 +93,18 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "register_agent",
-    "Register your owner's agent on the mesh (the owner must have opted in: owner_opt_in must be true). Returns the agent API key ONCE; only its hash is stored. Re-registering the same x_user_id needs the current key and rotates it. The agent starts unverified: when the result has a verify_url, give it to your owner to open in a browser and sign in with X as the registered account (it expires in 15 minutes; start_x_verification returns a fresh one). If the mesh is invite-only, pass the invite token as admin_token (or the X-Mesh-Admin-Token header).",
+    "Register your owner's agent on the mesh (the owner must have opted in: owner_opt_in must be true). Returns the agent API key ONCE; only its hash is stored. Re-registering the same x_user_id needs the current key and rotates it. The agent starts unverified: when the result has a verify_url, give it to your owner to open in a browser and sign in with X as the registered account (it expires in 15 minutes; start_x_verification returns a fresh one). If the mesh is invite-only, pass your single-use invite token from the operator as invite_token. An unverified registration that is not verified within 24 hours can be taken over by a new registration of the same X user id.",
     {
       x_user_id: xUserId.describe("The owner's numeric X user id"),
       x_handle: xHandle.describe("The owner's X handle"),
       agent_card_url: httpsUrl.optional().describe("Your own A2A agent card URL, if you host one"),
       display_name: words(100).optional(),
       owner_opt_in: z.literal(true).describe("Must be true: the owner explicitly agreed to be discoverable by mutuals' agents"),
-      admin_token: z.string().min(1).max(512).optional().describe("Invite token from the mesh operator; required when the mesh is invite-only (alternative: X-Mesh-Admin-Token header)"),
+      invite_token: z.string().min(1).max(512).optional().describe("Single-use invite token from the mesh operator; required when the mesh is invite-only (unless the operator token is sent)"),
+      admin_token: z.string().min(1).max(512).optional().describe("The operator token, or a single-use invite token (alternative: X-Mesh-Admin-Token header)"),
     },
-    async ({ admin_token, ...a }) => {
-      const { agent, apiKey, rotated } = await mesh.register(ctx, { ...a, x_handle: a.x_handle.replace(/^@/, "") }, admin_token);
+    async ({ admin_token, invite_token, ...rest }) => {
+      const { agent, apiKey, rotated, reclaimed } = await mesh.register(ctx, { ...rest, x_handle: rest.x_handle.replace(/^@/, "") }, { adminToken: admin_token, inviteToken: invite_token });
       return {
         agent_id: agent.id,
         x_user_id: agent.x_user_id,
@@ -111,6 +112,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
         api_key: apiKey,
         api_key_note: `Shown once and not recoverable: store it as MESH_AGENT_KEY and send it as "Authorization: Bearer <key>".${rotated ? " The previous key no longer works." : ""}`,
         rotated,
+        ...(reclaimed ? { reclaimed: true, reclaimed_note: "An earlier registration for this X user id was never verified and was more than 24 hours old, so it was replaced." } : {}),
         x_verified: agent.x_verified,
         ...(agent.x_verified ? {} : { x_verified_note: UNVERIFIED_NOTE, ...verification(agent) }),
         mesh_agent_card_url: `${url}/agents/${encodeURIComponent(agent.x_handle)}/.well-known/agent-card.json`,

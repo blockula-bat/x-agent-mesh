@@ -89,6 +89,11 @@ export class XAuth {
   /** /auth/x/login needs no key, so it is limited per IP. */
   private loginLimiter: RateLimiter;
 
+  /** Same rule as Mesh.staleUnverified: unverified, and registered at least 24 hours ago. */
+  private staleUnverified(a: Agent): boolean {
+    return !a.x_verified && this.now() - Date.parse(a.created_at) >= 24 * 3_600_000;
+  }
+
   constructor(
     private store: Store,
     private cfg: MeshConfig,
