@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { Agent, AgentPatch, NewAgent, NewMessage, NewThread, Store, StoredMessage, Thread, ThreadPatch, ThreadStatus } from "./store.js";
+import { retiredHandle, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, StoreError, THREAD_OVERHEAD_BYTES, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 const SCHEMA = `
@@ -69,6 +69,19 @@ create table if not exists mesh_meta (
   key text primary key,
   value text not null
 ) without rowid;
+-- Single-use registration invites (only the SHA-256 of each token is stored).
+create table if not exists mesh_invites (
+  id text primary key,
+  token_hash text not null unique,
+  x_user_id text,
+  x_handle text,
+  note text,
+  created_at text not null,
+  expires_at text not null,
+  used_at text,
+  used_by_x_user_id text,
+  revoked_at text
+);
 `;
 
 type CountedTable = "mesh_threads" | "mesh_messages";
@@ -512,10 +525,75 @@ export class SqliteStore implements Store {
       .reverse()
       .map((r) => message(r)!);
   }
+
+  // ---- single-use invites ----
+  async insertInvite(i: NewInvite) {
+    return invite(this.must(
+      "insert into mesh_invites (id, token_hash, x_user_id, x_handle, note, created_at, expires_at) values (?, ?, ?, ?, ?, ?, ?) returning *",
+      randomUUID(), i.token_hash, i.x_user_id, i.x_handle, i.note, this.stamp(), i.expires_at,
+    ))!;
+  }
+  async getInviteByHash(tokenHash: string) {
+    return invite(this.get("select * from mesh_invites where token_hash = ?", tokenHash));
+  }
+  async listInvites() {
+    return this.all("select * from mesh_invites order by rowid desc limit 500").map((r) => invite(r)!);
+  }
+  async revokeInvite(id: string, at: string) {
+    return invite(this.get("update mesh_invites set revoked_at = ? where id = ? and used_at is null and revoked_at is null returning *", at, id));
+  }
+  async claimInvite(id: string, usedBy: string, now: string) {
+    // One conditional UPDATE: of concurrent claims of one invite, exactly one changes the row.
+    return invite(this.get(
+      "update mesh_invites set used_at = ?, used_by_x_user_id = ? where id = ? and used_at is null and revoked_at is null and expires_at > ? returning *",
+      now, usedBy, id, now,
+    ));
+  }
+  async releaseInvite(id: string, usedBy: string) {
+    this.run(() => this.db.prepare("update mesh_invites set used_at = null, used_by_x_user_id = null where id = ? and used_at is not null and used_by_x_user_id = ?").run(id, usedBy));
+  }
+
+  // ---- reclaiming a squatted, unverified registration ----
+  async reclaimAgent(xUserId: string, a: NewAgent) {
+    return this.tx(() => {
+      const old = this.get("select id from mesh_agents where x_user_id = ? and x_verified = 0", xUserId);
+      if (!old || a.x_user_id !== xUserId) return null;
+      this.checkHandleFree(a.x_handle, xUserId);
+      const at = this.stamp();
+      // A new id: verification links issued for the old registration no longer match it.
+      return agent(this.must(
+        "update mesh_agents set id = ?, x_handle = ?, agent_card_url = ?, display_name = ?, owner_opt_in = ?, opted_in_at = ?, api_key_hash = ?, created_at = ?, updated_at = ? where x_user_id = ? returning *",
+        randomUUID(), a.x_handle, a.agent_card_url, a.display_name, a.owner_opt_in ? 1 : 0, a.opted_in_at, a.api_key_hash, at, at, xUserId,
+      ))!;
+    });
+  }
+  async retireUnverifiedAgent(xUserId: string) {
+    return this.tx(() => {
+      const old = this.get("select id from mesh_agents where x_user_id = ? and x_verified = 0", xUserId);
+      if (!old) return false;
+      this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(), xUserId);
+      return true;
+    });
+  }
 }
 
 const text = (v: unknown) => (v === null || v === undefined ? null : String(v));
 
+function invite(r: Row | undefined): Invite | null {
+  if (!r) return null;
+  return {
+    id: String(r.id),
+    token_hash: String(r.token_hash),
+    x_user_id: text(r.x_user_id),
+    x_handle: text(r.x_handle),
+    note: text(r.note),
+    created_at: String(r.created_at),
+    expires_at: String(r.expires_at),
+    used_at: text(r.used_at),
+    used_by_x_user_id: text(r.used_by_x_user_id),
+    revoked_at: text(r.revoked_at),
+  };
+}
 function agent(r: Row | undefined): Agent | null {
   if (!r) return null;
   return {

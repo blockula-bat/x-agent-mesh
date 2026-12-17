@@ -91,7 +91,55 @@ export interface Store {
   insertMessage(m: NewMessage, opts?: WriteOptions): Promise<StoredMessage>;
   /** The latest `limit` messages of a thread, oldest first. */
   listMessages(threadId: string, limit: number): Promise<StoredMessage[]>;
+
+  // ---- single-use invites ----
+  insertInvite(i: NewInvite): Promise<Invite>;
+  getInviteByHash(tokenHash: string): Promise<Invite | null>;
+  /** Newest first, at most 500. */
+  listInvites(): Promise<Invite[]>;
+  /** Sets revoked_at on an invite that is neither used nor revoked; null when there is no such invite (unknown, used or already revoked). */
+  revokeInvite(id: string, at: string): Promise<Invite | null>;
+  /**
+   * Marks the invite used (used_at, used_by_x_user_id) only if it is unused, unrevoked and not yet
+   * expired at `now`. Returns the updated row, or null when it could not be claimed. Atomic.
+   */
+  claimInvite(id: string, usedBy: string, now: string): Promise<Invite | null>;
+  /** Makes a claimed invite unused again, only if it is still marked used by `usedBy` (a registration that failed after claiming). */
+  releaseInvite(id: string, usedBy: string): Promise<void>;
+
+  // ---- reclaiming a squatted, unverified registration ----
+  /**
+   * Replaces an UNVERIFIED agent registered for `xUserId` with `a` (a fresh id, key and created_at),
+   * in one step. Returns null, changing nothing, when there is no such agent or it is verified.
+   * `a.x_handle` held by another agent gets StoreError `handle_taken`.
+   */
+  reclaimAgent(xUserId: string, a: NewAgent): Promise<Agent | null>;
+  /**
+   * Frees the handle of an UNVERIFIED agent registered for `xUserId`: the handle becomes a stored
+   * placeholder no X handle can equal, and its key stops working. False when there is no such agent or it is verified.
+   */
+  retireUnverifiedAgent(xUserId: string): Promise<boolean>;
 }
+
+/** A single-use registration invite. Only the SHA-256 of the token is stored. */
+export interface Invite {
+  id: string;
+  token_hash: string;
+  /** Binding: when set, only this X user id may register with the invite. */
+  x_user_id: string | null;
+  /** Binding: when set, only this X handle (any case) may register with the invite. */
+  x_handle: string | null;
+  note: string | null;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+  used_by_x_user_id: string | null;
+  revoked_at: string | null;
+}
+export type NewInvite = Pick<Invite, "token_hash" | "x_user_id" | "x_handle" | "note" | "expires_at">;
+
+/** A handle no X handle can equal (X handles are 1-15 letters, digits or underscores). */
+export const retiredHandle = (id: string) => `~retired-${id}`;
 
 // ---- memory ----
 
@@ -195,6 +243,51 @@ export class MemoryStore implements Store {
   async listMessages(threadId: string, limit: number) {
     return this.messages.filter((m) => m.thread_id === threadId).slice(-limit).map((m) => clone(m));
   }
+
+  private invites = new Map<string, Invite>();
+  async insertInvite(i: NewInvite) {
+    const row: Invite = { id: randomUUID(), created_at: this.stamp(), used_at: null, used_by_x_user_id: null, revoked_at: null, ...i };
+    this.invites.set(row.id, row);
+    return clone(row);
+  }
+  async getInviteByHash(tokenHash: string) {
+    for (const i of this.invites.values()) if (i.token_hash === tokenHash) return clone(i);
+    return null;
+  }
+  async listInvites() {
+    return [...this.invites.values()].reverse().slice(0, 500).map((i) => clone(i));
+  }
+  async revokeInvite(id: string, at: string) {
+    const i = this.invites.get(id);
+    if (!i || i.used_at || i.revoked_at) return null;
+    i.revoked_at = at;
+    return clone(i);
+  }
+  async claimInvite(id: string, usedBy: string, now: string) {
+    const i = this.invites.get(id);
+    if (!i || i.used_at || i.revoked_at || !(Date.parse(i.expires_at) > Date.parse(now))) return null;
+    Object.assign(i, { used_at: now, used_by_x_user_id: usedBy });
+    return clone(i);
+  }
+  async releaseInvite(id: string, usedBy: string) {
+    const i = this.invites.get(id);
+    if (i && i.used_at && i.used_by_x_user_id === usedBy) Object.assign(i, { used_at: null, used_by_x_user_id: null });
+  }
+  async reclaimAgent(xUserId: string, a: NewAgent) {
+    const old = this.agents.get(xUserId);
+    if (!old || old.x_verified || a.x_user_id !== xUserId) return null;
+    this.checkHandleFree(a.x_handle, xUserId);
+    const at = this.stamp();
+    const row: Agent = { id: randomUUID(), x_verified: false, stored_bytes: old.stored_bytes, created_at: at, updated_at: at, ...a };
+    this.agents.set(xUserId, row);
+    return clone(row);
+  }
+  async retireUnverifiedAgent(xUserId: string) {
+    const old = this.agents.get(xUserId);
+    if (!old || old.x_verified) return false;
+    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, updated_at: this.stamp() });
+    return true;
+  }
 }
 
 function clone<T>(v: T): T {
@@ -283,6 +376,50 @@ export class SupabaseStore implements Store {
       await this.db.from("mesh_messages").select("*").eq("thread_id", threadId).order("created_at", { ascending: false }).limit(limit),
     );
     return rows.reverse();
+  }
+
+  // ---- single-use invites ----
+  async insertInvite(i: NewInvite) {
+    return must<Invite>(await this.db.from("mesh_invites").insert(i).select("*").single());
+  }
+  async getInviteByHash(tokenHash: string) {
+    return one<Invite>(await this.db.from("mesh_invites").select("*").eq("token_hash", tokenHash).maybeSingle());
+  }
+  async listInvites() {
+    return many<Invite>(await this.db.from("mesh_invites").select("*").order("created_at", { ascending: false }).limit(500));
+  }
+  async revokeInvite(id: string, at: string) {
+    return one<Invite>(await this.db.from("mesh_invites").update({ revoked_at: at }).eq("id", id).is("used_at", null).is("revoked_at", null).select("*").maybeSingle());
+  }
+  async claimInvite(id: string, usedBy: string, now: string) {
+    return one<Invite>(
+      await this.db.from("mesh_invites").update({ used_at: now, used_by_x_user_id: usedBy }).eq("id", id).is("used_at", null).is("revoked_at", null).gt("expires_at", now).select("*").maybeSingle(),
+    );
+  }
+  async releaseInvite(id: string, usedBy: string) {
+    check(await this.db.from("mesh_invites").update({ used_at: null, used_by_x_user_id: null }).eq("id", id).not("used_at", "is", null).eq("used_by_x_user_id", usedBy));
+  }
+
+  // ---- reclaiming a squatted, unverified registration ----
+  async reclaimAgent(xUserId: string, a: NewAgent) {
+    if (a.x_user_id !== xUserId) return null;
+    return one<Agent>(
+      await this.db
+        .from("mesh_agents")
+        .update({ ...a, id: randomUUID(), x_verified: false, created_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq("x_user_id", xUserId)
+        .eq("x_verified", false)
+        .select("*")
+        .maybeSingle(),
+    );
+  }
+  async retireUnverifiedAgent(xUserId: string) {
+    const old = await this.getAgentByXUserId(xUserId);
+    if (!old || old.x_verified) return false;
+    const rows = many<{ id: string }>(
+      await this.db.from("mesh_agents").update({ x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false }).eq("x_user_id", xUserId).eq("x_verified", false).select("id"),
+    );
+    return rows.length > 0;
   }
 }
 

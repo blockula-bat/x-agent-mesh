@@ -7,7 +7,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { agentCardFor, handleA2A, meshAgentCard, RPC } from "./a2a.js";
 import { LIMITS, normalizeOrigin, xOAuthConfigured } from "./config.js";
 import { buildMcpServer, VERSION } from "./mcp.js";
-import type { CallContext, Mesh } from "./mesh.js";
+import { MeshError, type CallContext, type Mesh } from "./mesh.js";
 import { RateLimiter } from "./ratelimit.js";
 
 /** The whole request (headers and body) must arrive within this long: bodies are at most 1 MB. */
@@ -170,6 +170,57 @@ async function handleMcp(mesh: Mesh, ctx: CallContext, req: IncomingMessage, res
   await transport.handleRequest(req, res, body);
 }
 
+const ADMIN_STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, invalid: 400, conflict: 409, rate_limited: 429 };
+
+/** Failed operator logins per address: slows guessing MESH_ADMIN_TOKEN through the admin routes. */
+const adminFailures = new WeakMap<Mesh, RateLimiter>();
+
+/**
+ * Operator-only invite management, authenticated with MESH_ADMIN_TOKEN in the X-Mesh-Admin-Token
+ * header (or "Authorization: Bearer <MESH_ADMIN_TOKEN>"):
+ *   POST /admin/invites              mint ({ x_user_id?, x_handle?, note?, expires_in_days? })
+ *   GET  /admin/invites              list
+ *   POST /admin/invites/<id>/revoke  revoke an unused invite
+ */
+async function handleAdminInvites(mesh: Mesh, req: IncomingMessage, res: ServerResponse, path: string, ctx: CallContext, ip: string) {
+  let fails = adminFailures.get(mesh);
+  if (!fails) adminFailures.set(mesh, (fails = new RateLimiter({ capacity: 10, refillPerSec: 10 / 3600 }, mesh.now)));
+  const wait = fails.peek(ip);
+  if (wait > 0) return json(res, 429, { error: "rate_limited", message: "Too many failed operator logins from this address.", retry_after_seconds: wait }, { "Retry-After": String(wait) });
+  if (!originAllowed(mesh.cfg.allowedOrigins, req.headers.origin)) return json(res, 403, { error: "forbidden", message: "Origin not allowed" });
+  const adminCtx: CallContext = { ...ctx, adminToken: ctx.adminToken ?? ctx.apiKey };
+  try {
+    if (path === "/admin/invites" && req.method === "POST") {
+      let input: Record<string, unknown> = {};
+      const raw = await readBody(req, 16_384);
+      if (raw.trim() !== "") {
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+          input = parsed as Record<string, unknown>;
+        } catch {
+          return json(res, 400, { error: "invalid", message: "Send a JSON object body, or no body." });
+        }
+      }
+      for (const k of ["x_user_id", "x_handle", "note"]) if (input[k] !== undefined && typeof input[k] !== "string") return json(res, 400, { error: "invalid", message: k + " must be a string." });
+      if (input.expires_in_days !== undefined && typeof input.expires_in_days !== "number") return json(res, 400, { error: "invalid", message: "expires_in_days must be a number." });
+      return json(res, 201, await mesh.mintInvite(adminCtx, input as { x_user_id?: string; x_handle?: string; note?: string; expires_in_days?: number }));
+    }
+    if (path === "/admin/invites" && req.method === "GET") return json(res, 200, await mesh.listInvites(adminCtx));
+    const revoke = /^\/admin\/invites\/([^/]+)\/revoke$/.exec(path);
+    if (revoke && req.method === "POST") return json(res, 200, await mesh.revokeInvite(adminCtx, decodeURIComponent(revoke[1] ?? "")));
+    return json(res, path === "/admin/invites" ? 405 : 404, { error: path === "/admin/invites" ? "method_not_allowed" : "not_found" });
+  } catch (e) {
+    if (e instanceof BodyTooLarge) return json(res, 413, { error: "invalid", message: "Request body too large" }, { Connection: "close" });
+    if (e instanceof ClientGone) throw e;
+    if (e instanceof MeshError) {
+      if (e.code === "unauthorized") fails.take(ip);
+      return json(res, ADMIN_STATUS[e.code] ?? 400, { error: e.code, message: e.message });
+    }
+    throw e;
+  }
+}
+
 export function createHttpServer(mesh: Mesh): Server {
   /** Every request except /healthz, per client address, before anything is parsed or looked up. */
   const limiter = new RateLimiter(mesh.cfg.httpRate, mesh.now);
@@ -212,6 +263,9 @@ export function createHttpServer(mesh: Mesh): Server {
           );
         }
 
+        if (path === "/admin/invites" || path.startsWith("/admin/invites/")) {
+          return await handleAdminInvites(mesh, req, res, path, context(req, ip), ip);
+        }
         if (path === "/auth/x/login" || path === "/auth/x/callback") {
           if (req.method !== "GET") return json(res, 405, { error: "method_not_allowed", message: "Open this URL in a browser (GET)." }, { Allow: "GET" });
           const query = url.searchParams;

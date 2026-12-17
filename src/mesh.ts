@@ -4,7 +4,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { LIMITS, type MeshConfig } from "./config.js";
 import { RateLimiter } from "./ratelimit.js";
-import { messageBytes, StoreError, threadBytes, type Agent, type MessageKind, type NewThread, type Store, type StoredMessage, type Thread, type ThreadStatus } from "./store.js";
+import { messageBytes, StoreError, threadBytes, type Agent, type Invite, type MessageKind, type NewThread, type Store, type StoredMessage, type Thread, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
 import { UNVERIFIED_NOTE, XAuth } from "./xauth.js";
 
@@ -50,6 +50,31 @@ export interface RegisterInput {
   agent_card_url?: string;
   display_name?: string;
 }
+
+/** Registration credentials: the operator token (admin_token argument), or a single-use invite. */
+export interface RegisterAuth {
+  adminToken?: string;
+  inviteToken?: string;
+}
+
+export interface MintInviteInput {
+  x_user_id?: string;
+  x_handle?: string;
+  note?: string;
+  /** Default 7. */
+  expires_in_days?: number;
+}
+
+export const INVITE_DEFAULT_DAYS = 7;
+export const INVITE_MAX_DAYS = 90;
+/**
+ * An unverified registration younger than this keeps its x_user_id and handle, so its owner has
+ * time to finish Sign in with X. After it, a new registration may take them over.
+ */
+export const UNVERIFIED_HOLD_MS = 24 * 3_600_000;
+
+export type InviteStatus = "unused" | "used" | "revoked" | "expired";
+
 
 export interface PostInput {
   text: string;
@@ -179,53 +204,183 @@ export class Mesh {
    * The only place agents and keys are created, so gating it gates every write: all other tools and
    * every A2A call need a key issued here. `adminToken` is the tool argument; ctx.adminToken the header.
    */
-  async register(ctx: CallContext, input: RegisterInput, adminToken?: string) {
+  async register(ctx: CallContext, input: RegisterInput, auth: string | RegisterAuth = {}) {
+    const { adminToken, inviteToken } = typeof auth === "string" ? { adminToken: auth, inviteToken: undefined } : auth;
     // The limit is taken first, so wrong-token attempts count against the per-IP bucket too.
     this.limit(this.ipLimiter, ctx.ip, "registrations from this address");
     const required = this.cfg.adminToken;
-    if (required) {
-      const offered = [adminToken, ctx.adminToken].filter((t): t is string => typeof t === "string" && t !== "");
-      if (!offered.some((t) => sameSecret(t, required))) {
+    const offered = [adminToken, ctx.adminToken].filter((t): t is string => typeof t === "string" && t !== "");
+    const operator = required !== "" && offered.some((t) => sameSecret(t, required));
+    let invite: Invite | null = null;
+    if (required && !operator) {
+      // An invite passed as admin_token (the old argument name) is accepted too.
+      const candidate = inviteToken || (offered.length === 1 ? offered[0] : undefined);
+      if (candidate) {
+        invite = await this.checkInvite(candidate, input);
+      } else {
         throw new MeshError(
           "forbidden",
           offered.length
             ? "Invalid registration invite token."
-            : "Registration on this mesh is invite-only: pass the invite token as the `admin_token` argument or the `X-Mesh-Admin-Token` header (stdio: set MESH_ADMIN_TOKEN).",
+            : "Registration on this mesh is invite-only: pass a single-use invite token from the operator as the `invite_token` argument.",
         );
       }
     }
+    // Serializes registrations in this process, so an invite claim and the writes that follow it,
+    // and the unverified-hold checks, do not interleave with another registration.
+    return this.serial(() => this.registerChecked(ctx, input, invite));
+  }
+
+  private regChain: Promise<unknown> = Promise.resolve();
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.regChain.then(fn, fn);
+    this.regChain = run.catch(() => {});
+    return run;
+  }
+
+  private inviteProblem(inv: Invite | null): MeshError | null {
+    if (!inv) return new MeshError("forbidden", "Invalid registration invite token.");
+    if (inv.revoked_at) return new MeshError("forbidden", "This invite was revoked.");
+    if (inv.used_at) return new MeshError("forbidden", "This invite was already used. Invites are single-use: ask the operator for a new one.");
+    if (!(Date.parse(inv.expires_at) > this.now())) return new MeshError("forbidden", "This invite has expired. Ask the operator for a new one.");
+    return null;
+  }
+
+  private async checkInvite(token: string, input: RegisterInput): Promise<Invite> {
+    const inv = await this.store.getInviteByHash(sha256(token));
+    const problem = this.inviteProblem(inv);
+    if (problem || !inv) throw problem ?? new MeshError("forbidden", "Invalid registration invite token.");
+    if (inv.x_user_id && inv.x_user_id !== input.x_user_id) {
+      throw new MeshError("forbidden", "This invite was issued for a different X user id.");
+    }
+    if (inv.x_handle && inv.x_handle.toLowerCase() !== input.x_handle.toLowerCase()) {
+      throw new MeshError("forbidden", "This invite was issued for a different X handle.");
+    }
+    return inv;
+  }
+
+  /** True when `a` is unverified and its registration is at least UNVERIFIED_HOLD_MS old. */
+  staleUnverified(a: Agent): boolean {
+    return !a.x_verified && this.now() - Date.parse(a.created_at) >= UNVERIFIED_HOLD_MS;
+  }
+
+  private async registerChecked(ctx: CallContext, input: RegisterInput, invite: Invite | null) {
     const idTaken = () => new MeshError("forbidden", "This x_user_id is already registered. Re-registering (which rotates the key) requires the agent's current API key as the bearer token / MESH_AGENT_KEY.");
     const handleTaken = () => new MeshError("conflict", "This x_handle is already registered to a different x_user_id.");
     const existing = await this.store.getAgentByXUserId(input.x_user_id);
-    if (existing) {
-      const ok = ctx.apiKey && existing.api_key_hash && sameHash(sha256(ctx.apiKey), existing.api_key_hash);
-      if (!ok) throw idTaken();
-    }
+    const rotating = Boolean(existing && ctx.apiKey && existing.api_key_hash && sameHash(sha256(ctx.apiKey), existing.api_key_hash));
+    if (existing && !rotating && !this.staleUnverified(existing)) throw idTaken();
+    const reclaim = Boolean(existing && !rotating);
     const holder = await this.store.getAgentByHandle(input.x_handle);
-    if (holder && holder.x_user_id !== input.x_user_id) throw handleTaken();
-    const apiKey = `xam_${randomBytes(32).toString("base64url")}`;
-    const fields = {
-      x_handle: input.x_handle,
-      agent_card_url: input.agent_card_url ?? null,
-      display_name: input.display_name ? clean(input.display_name, 100) : null,
-      owner_opt_in: true,
-      opted_in_at: existing?.opted_in_at ?? new Date(this.now()).toISOString(),
-      api_key_hash: sha256(apiKey),
-      // Verification proved the X account's id and its handle at that time. A key holder renaming
-      // the agent afterwards has proven nothing about the new handle: verify again.
-      ...(existing?.x_verified && existing.x_handle.toLowerCase() !== input.x_handle.toLowerCase() ? { x_verified: false } : {}),
-    };
-    // The checks above give the usual answers. The store repeats them atomically with the write,
-    // so two registrations racing for one handle (or one x_user_id) cannot both succeed.
-    let agent: Agent;
+    const holderBlocks = Boolean(holder && holder.x_user_id !== input.x_user_id);
+    if (holder && holderBlocks && !this.staleUnverified(holder)) throw handleTaken();
+
+    // Claim the invite only once the registration can succeed; released again if a write fails.
+    if (invite && !(await this.store.claimInvite(invite.id, input.x_user_id, new Date(this.now()).toISOString()))) {
+      throw this.inviteProblem(await this.store.getInviteByHash(invite.token_hash)) ?? new MeshError("forbidden", "This invite could not be used.");
+    }
     try {
-      agent = existing ? await this.store.updateAgent(existing.x_user_id, fields) : await this.store.insertAgent({ x_user_id: input.x_user_id, ...fields });
+      if (holder && holderBlocks) await this.store.retireUnverifiedAgent(holder.x_user_id);
+      const apiKey = "xam_" + randomBytes(32).toString("base64url");
+      const fields = {
+        x_handle: input.x_handle,
+        agent_card_url: input.agent_card_url ?? null,
+        display_name: input.display_name ? clean(input.display_name, 100) : null,
+        owner_opt_in: true,
+        opted_in_at: rotating ? (existing?.opted_in_at ?? new Date(this.now()).toISOString()) : new Date(this.now()).toISOString(),
+        api_key_hash: sha256(apiKey),
+        // Verification proved the X account's id and its handle at that time. A key holder renaming
+        // the agent afterwards has proven nothing about the new handle: verify again.
+        ...(rotating && existing?.x_verified && existing.x_handle.toLowerCase() !== input.x_handle.toLowerCase() ? { x_verified: false } : {}),
+      };
+      // The checks above give the usual answers. The store repeats them atomically with the write,
+      // so two registrations racing for one handle (or one x_user_id) cannot both succeed.
+      let agent: Agent;
+      try {
+        if (reclaim) {
+          const r = await this.store.reclaimAgent(input.x_user_id, { x_user_id: input.x_user_id, ...fields });
+          if (!r) throw idTaken();
+          agent = r;
+        } else {
+          agent = rotating && existing ? await this.store.updateAgent(existing.x_user_id, fields) : await this.store.insertAgent({ x_user_id: input.x_user_id, ...fields });
+        }
+      } catch (e) {
+        if (e instanceof StoreError && e.code === "handle_taken") throw handleTaken();
+        if (e instanceof StoreError && e.code === "x_user_id_taken") throw idTaken();
+        throw e;
+      }
+      return { agent, apiKey, rotated: rotating, reclaimed: reclaim };
     } catch (e) {
-      if (e instanceof StoreError && e.code === "handle_taken") throw handleTaken();
-      if (e instanceof StoreError && e.code === "x_user_id_taken") throw idTaken();
+      if (invite) await this.store.releaseInvite(invite.id, input.x_user_id).catch(() => {});
       throw e;
     }
-    return { agent, apiKey, rotated: Boolean(existing) };
+  }
+
+  // ---- invites (operator only) ----
+
+  private requireOperator(ctx: CallContext, adminToken?: string) {
+    const required = this.cfg.adminToken;
+    if (!required) throw new MeshError("forbidden", "Invite management needs MESH_ADMIN_TOKEN to be set on the server.");
+    const offered = [adminToken, ctx.adminToken].filter((t): t is string => typeof t === "string" && t !== "");
+    if (!offered.some((t) => sameSecret(t, required))) throw new MeshError("unauthorized", "Operator authentication required: send MESH_ADMIN_TOKEN as the X-Mesh-Admin-Token header.");
+  }
+
+  inviteStatus(i: Invite): InviteStatus {
+    if (i.revoked_at) return "revoked";
+    if (i.used_at) return "used";
+    if (!(Date.parse(i.expires_at) > this.now())) return "expired";
+    return "unused";
+  }
+
+  private inviteView(i: Invite) {
+    return {
+      id: i.id,
+      status: this.inviteStatus(i),
+      x_user_id: i.x_user_id,
+      x_handle: i.x_handle,
+      note: i.note,
+      created_at: i.created_at,
+      expires_at: i.expires_at,
+      used_at: i.used_at,
+      used_by_x_user_id: i.used_by_x_user_id,
+      revoked_at: i.revoked_at,
+    };
+  }
+
+  /** Mints a single-use invite. The token is returned once; only its hash is stored. */
+  async mintInvite(ctx: CallContext, input: MintInviteInput, adminToken?: string) {
+    this.requireOperator(ctx, adminToken);
+    const days = input.expires_in_days ?? INVITE_DEFAULT_DAYS;
+    if (!Number.isFinite(days) || days <= 0 || days > INVITE_MAX_DAYS) throw new MeshError("invalid", "expires_in_days must be more than 0 and at most " + INVITE_MAX_DAYS + ".");
+    if (input.x_user_id !== undefined && !/^\d{1,20}$/.test(input.x_user_id)) throw new MeshError("invalid", "x_user_id must be 1-20 digits.");
+    const handle = input.x_handle?.replace(/^@/, "");
+    if (handle !== undefined && !/^[A-Za-z0-9_]{1,15}$/.test(handle)) throw new MeshError("invalid", "x_handle must be 1-15 letters, digits or underscores.");
+    if (input.note !== undefined && input.note.length > 200) throw new MeshError("invalid", "note must be at most 200 characters.");
+    const token = "xmi_" + randomBytes(32).toString("base64url");
+    const row = await this.store.insertInvite({
+      token_hash: sha256(token),
+      x_user_id: input.x_user_id ?? null,
+      x_handle: handle ? handle.toLowerCase() : null,
+      note: input.note ? clean(input.note, 200) : null,
+      expires_at: new Date(this.now() + days * 86_400_000).toISOString(),
+    });
+    return { invite_token: token, invite: this.inviteView(row), note: "Shown once: only its hash is stored. Give it only to the person you invited; it works for one registration." };
+  }
+
+  async listInvites(ctx: CallContext, adminToken?: string) {
+    this.requireOperator(ctx, adminToken);
+    return { invites: (await this.store.listInvites()).map((i) => this.inviteView(i)) };
+  }
+
+  async revokeInvite(ctx: CallContext, id: string, adminToken?: string) {
+    this.requireOperator(ctx, adminToken);
+    const row = await this.store.revokeInvite(id, new Date(this.now()).toISOString());
+    if (!row) {
+      const known = (await this.store.listInvites()).find((i) => i.id === id);
+      if (!known) throw new MeshError("not_found", "No such invite.");
+      throw new MeshError("conflict", "This invite is already " + this.inviteStatus(known) + ".");
+    }
+    return { invite: this.inviteView(row) };
   }
 
   // ---- mutuals ----
