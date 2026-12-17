@@ -1,12 +1,13 @@
 // SQLite persistence (the default store), on Node's built-in `node:sqlite`: no npm dependency.
 // Same tables as the Supabase DDL in supabase/migrations, translated: uuids and timestamps
 // are TEXT (ISO 8601, UTC), booleans are 0/1, arrays and the A2A message are JSON text.
-import { randomUUID } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { participation, threadState, type RegistrationOptions, type MessageOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
-import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, StoreError, THREAD_OVERHEAD_BYTES, xUserIdTaken, type WriteOptions } from "./store-shared.js";
+import { DEFAULT_MAX_KEYS, stepBucket, type RateMode, type RateRequest } from "./ratelimit.js";
+import { participation, threadState, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
+import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, storageCapExceeded, StoreError, THREAD_OVERHEAD_BYTES, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 const SCHEMA = `
 create table if not exists mesh_agents (
@@ -90,6 +91,47 @@ create table if not exists mesh_invites (
   used_by_x_user_id text,
   revoked_at text
 );
+-- Persisted ephemeral state: survives restarts / Fly auto_stop_machines.
+create table if not exists mesh_verify_tickets (
+  ticket_hash text primary key,
+  agent_id text not null unique,
+  x_user_id text not null,
+  x_handle text not null,
+  display_name text,
+  agent_version text not null,
+  expires_at text not null,
+  created_at text not null
+);
+create index if not exists mesh_verify_tickets_expires_idx on mesh_verify_tickets (expires_at);
+create table if not exists mesh_oauth_states (
+  state_hash text primary key,
+  verifier text not null,
+  cookie_hash text not null,
+  ticket_hash text,
+  agent_id text,
+  x_user_id text,
+  expires_at text not null,
+  created_at text not null
+);
+create index if not exists mesh_oauth_states_expires_idx on mesh_oauth_states (expires_at);
+create table if not exists mesh_mutual_cache (
+  x_user_id text primary key,
+  agent_id text not null,
+  ids text not null check (json_valid(ids)),
+  id_count integer not null default 0,
+  updated_at text not null,
+  expires_at text not null
+);
+create index if not exists mesh_mutual_cache_expires_idx on mesh_mutual_cache (expires_at);
+create table if not exists mesh_rate_limits (
+  scope text not null,
+  key text not null,
+  tokens real not null,
+  updated_at integer not null,
+  expires_at integer not null,
+  primary key (scope, key)
+) without rowid;
+create index if not exists mesh_rate_limits_expires_idx on mesh_rate_limits (expires_at);
 `;
 
 type CountedTable = "mesh_threads" | "mesh_messages";
@@ -360,6 +402,10 @@ export class SqliteStore implements Store {
       // Thrown inside the transaction: the row just inserted is rolled back with it.
       if (used + bytes > opts.limitBytes) throw quotaExceeded(used, bytes, opts.limitBytes);
     }
+    if (opts?.totalLimitBytes !== undefined) {
+      const total = Number(this.must("select coalesce(sum(stored_bytes), 0) as total from mesh_agents").total);
+      if (total + bytes > opts.totalLimitBytes) throw storageCapExceeded(total, bytes, opts.totalLimitBytes);
+    }
     this.run(() => this.db.prepare("update mesh_agents set stored_bytes = stored_bytes + ? where x_user_id = ?").run(bytes, author));
     // The mark moves only from the row directly below this one: then every row up to here is
     // counted. If it is anywhere else, some row in between was written without being counted (an
@@ -603,15 +649,35 @@ export class SqliteStore implements Store {
     params.push(this.stamp(ifUpdatedAt));
     return thread(this.get(`update mesh_threads set ${sets.join(", ")} where id = ? and updated_at = ? returning *`, ...params, id, ifUpdatedAt));
   }
-  async listThreadsFor(xUserId: string, status?: ThreadStatus) {
+  async listThreadsFor(xUserId: string, status?: ThreadStatus, opts?: ThreadListOptions) {
+    const limit = Math.max(0, Math.floor(opts?.limit ?? 100));
+    if (limit === 0) return [];
     // CROSS JOIN fixes the join order: this agent's rows first (primary-key prefix), then each
     // thread by id. Left to itself the planner may walk every thread in updated_at order instead.
-    const from = `from mesh_thread_participants p cross join mesh_threads t on t.id = p.thread_id where p.x_user_id = ?
-      and not exists (select 1 from json_each(t.declined_by) where value = p.x_user_id)
-      and not exists (select 1 from json_each(t.left_by) where value = p.x_user_id)`;
-    const rows = status
-      ? this.all(`select t.* ${from} and t.status = ? order by t.updated_at desc, t.rowid desc limit 100`, xUserId, status)
-      : this.all(`select t.* ${from} order by t.updated_at desc, t.rowid desc limit 100`, xUserId);
+    const where: string[] = [
+      "p.x_user_id = ?",
+      "not exists (select 1 from json_each(t.declined_by) where value = p.x_user_id)",
+      "not exists (select 1 from json_each(t.left_by) where value = p.x_user_id)",
+    ];
+    const params: SQLInputValue[] = [xUserId];
+    if (status) {
+      where.push("t.status = ?");
+      params.push(status);
+    }
+    if (opts?.updatedSince) {
+      where.push("t.updated_at >= ?");
+      params.push(opts.updatedSince);
+    }
+    if (opts?.cursor) {
+      where.push("(t.updated_at < ? or (t.updated_at = ? and t.id < ?))");
+      params.push(opts.cursor.updated_at, opts.cursor.updated_at, opts.cursor.id);
+    }
+    const orderBy = opts?.cursor ? "t.updated_at desc, t.id desc" : "t.updated_at desc, t.rowid desc";
+    params.push(limit);
+    const rows = this.all(
+      `select t.* from mesh_thread_participants p cross join mesh_threads t on t.id = p.thread_id where ${where.join(" and ")} order by ${orderBy} limit ?`,
+      ...params,
+    );
     return rows.map((r) => thread(r)!);
   }
   private existingMessage(threadId: string, sender: string, messageId: string) {
@@ -649,11 +715,22 @@ export class SqliteStore implements Store {
     this.count(row.from_x_user_id, "mesh_messages", row.id, opts);
     return row;
   }
-  async listMessages(threadId: string, limit: number, through?: StoredMessage) {
+  async listMessages(threadId: string, limit: number, through?: StoredMessage, before?: MessageCursor) {
     const n = Math.max(0, Math.floor(limit));
-    const rows = through
-      ? this.all("select * from mesh_messages where thread_id = ? and rowid <= (select rowid from mesh_messages where id = ?) order by rowid desc limit ?", threadId, through.id, n)
-      : this.all("select * from mesh_messages where thread_id = ? order by rowid desc limit ?", threadId, n);
+    if (n === 0) return [];
+    const where: string[] = ["thread_id = ?"];
+    const params: SQLInputValue[] = [threadId];
+    if (through) {
+      where.push("rowid <= (select rowid from mesh_messages where id = ?)");
+      params.push(through.id);
+    }
+    if (before) {
+      where.push("(created_at < ? or (created_at = ? and id < ?))");
+      params.push(before.created_at, before.created_at, before.id);
+    }
+    const orderBy = before ? "created_at desc, id desc" : "rowid desc";
+    params.push(n);
+    const rows = this.all(`select * from mesh_messages where ${where.join(" and ")} order by ${orderBy} limit ?`, ...params);
     return rows.reverse().map((r) => message(r)!);
   }
 
@@ -725,6 +802,232 @@ export class SqliteStore implements Store {
     this.db.prepare("update mesh_agents set x_handle = ?, api_key_hash = null, owner_opt_in = 0, updated_at = ? where x_user_id = ?").run(retiredHandle(String(old.id)), this.stamp(String(old.updated_at)), xUserId);
     return true;
   }
+
+  // ---- persisted ephemeral state ----
+  async putVerifyTicket(ticket: VerifyTicket, opts?: { maxTickets?: number; expireBefore?: string }) {
+    this.tx(() => {
+      this.db.prepare("delete from mesh_verify_tickets where agent_id = ?").run(ticket.agent_id);
+      const max = opts?.maxTickets ?? 10_000;
+      let count = Number(this.must("select count(*) as n from mesh_verify_tickets").n);
+      if (count >= max) {
+        if (opts?.expireBefore) {
+          this.db.prepare("delete from mesh_verify_tickets where expires_at <= ?").run(opts.expireBefore);
+          count = Number(this.must("select count(*) as n from mesh_verify_tickets").n);
+        }
+        if (count >= max) {
+          this.db.prepare("delete from mesh_verify_tickets where rowid in (select rowid from mesh_verify_tickets order by rowid asc limit ?)").run(count - max + 1);
+        }
+      }
+      this.db.prepare(
+        `insert into mesh_verify_tickets (ticket_hash, agent_id, x_user_id, x_handle, display_name, agent_version, expires_at, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(ticket.ticket_hash, ticket.agent_id, ticket.x_user_id, ticket.x_handle, ticket.display_name, ticket.agent_version, ticket.expires_at, ticket.created_at);
+    });
+  }
+  async getVerifyTicket(ticketHash: string) {
+    return verifyTicket(this.get("select * from mesh_verify_tickets where ticket_hash = ?", ticketHash));
+  }
+  async deleteVerifyTicket(ticketHash: string) {
+    this.run(() => this.db.prepare("delete from mesh_verify_tickets where ticket_hash = ?").run(ticketHash));
+  }
+  async deleteVerifyTicketsForAgent(agentId: string) {
+    this.run(() => this.db.prepare("delete from mesh_verify_tickets where agent_id = ?").run(agentId));
+  }
+  async pruneVerifyTickets(beforeIso: string) {
+    return Number(this.run(() => this.db.prepare("delete from mesh_verify_tickets where expires_at <= ?").run(beforeIso)).changes);
+  }
+
+  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }) {
+    this.tx(() => {
+      const max = opts?.maxPending ?? 2_000;
+      let count = Number(this.must("select count(*) as n from mesh_oauth_states").n);
+      if (count >= max) {
+        if (opts?.nowIso) {
+          this.db.prepare("delete from mesh_oauth_states where expires_at <= ?").run(opts.nowIso);
+          count = Number(this.must("select count(*) as n from mesh_oauth_states").n);
+        }
+        if (count >= max) {
+          // Drop unbound ("who am I") states first, oldest first; then oldest bound states.
+          this.db.prepare(
+            `delete from mesh_oauth_states where rowid in (
+               select rowid from mesh_oauth_states order by case when ticket_hash is null then 0 else 1 end asc, rowid asc limit ?
+             )`,
+          ).run(count - max + 1);
+        }
+      }
+      this.db.prepare(
+        `insert or replace into mesh_oauth_states (state_hash, verifier, cookie_hash, ticket_hash, agent_id, x_user_id, expires_at, created_at)
+         values (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(state.state_hash, state.verifier, state.cookie_hash, state.ticket_hash, state.agent_id, state.x_user_id, state.expires_at, state.created_at);
+    });
+  }
+  async getOAuthState(stateHash: string) {
+    return oauthState(this.get("select * from mesh_oauth_states where state_hash = ?", stateHash));
+  }
+  async deleteOAuthState(stateHash: string) {
+    return Number(this.run(() => this.db.prepare("delete from mesh_oauth_states where state_hash = ?").run(stateHash)).changes) > 0;
+  }
+  async pruneOAuthStates(beforeIso: string) {
+    return Number(this.run(() => this.db.prepare("delete from mesh_oauth_states where expires_at <= ?").run(beforeIso)).changes);
+  }
+
+  async putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }) {
+    this.tx(() => {
+      this.db.prepare("delete from mesh_mutual_cache where x_user_id = ?").run(entry.x_user_id);
+      const maxSets = opts?.maxSets ?? 5_000;
+      const maxIdsTotal = opts?.maxIdsTotal ?? 200_000;
+      const stats = () => {
+        const r = this.must("select count(*) as n, coalesce(sum(id_count), 0) as total from mesh_mutual_cache");
+        return { n: Number(r.n), total: Number(r.total) };
+      };
+      let s = stats();
+      if (s.n >= maxSets || s.total + entry.ids.length > maxIdsTotal) {
+        if (opts?.nowIso) {
+          this.db.prepare("delete from mesh_mutual_cache where expires_at <= ?").run(opts.nowIso);
+          s = stats();
+        }
+        while (s.n > 0 && (s.n >= maxSets || s.total + entry.ids.length > maxIdsTotal)) {
+          const oldest = this.get("select x_user_id, id_count from mesh_mutual_cache order by rowid asc limit 1");
+          if (!oldest) break;
+          this.db.prepare("delete from mesh_mutual_cache where x_user_id = ?").run(String(oldest.x_user_id));
+          s.n -= 1;
+          s.total -= Number(oldest.id_count);
+        }
+      }
+      this.db.prepare(
+        `insert into mesh_mutual_cache (x_user_id, agent_id, ids, id_count, updated_at, expires_at)
+         values (?, ?, ?, ?, ?, ?)`,
+      ).run(entry.x_user_id, entry.agent_id, JSON.stringify(entry.ids), entry.ids.length, entry.updated_at, entry.expires_at);
+    });
+  }
+  async getMutualCache(xUserId: string) {
+    return mutualCache(this.get("select * from mesh_mutual_cache where x_user_id = ?", xUserId));
+  }
+  async deleteMutualCache(xUserId: string) {
+    this.run(() => this.db.prepare("delete from mesh_mutual_cache where x_user_id = ?").run(xUserId));
+  }
+  async pruneMutualCache(beforeIso: string) {
+    return Number(this.run(() => this.db.prepare("delete from mesh_mutual_cache where expires_at <= ?").run(beforeIso)).changes);
+  }
+
+  async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {
+    if (mode === "peek") {
+      const row = this.get("select tokens, updated_at from mesh_rate_limits where scope = ? and key = ?", req.scope, req.key);
+      const current = row ? { tokens: Number(row.tokens), updated_at: Number(row.updated_at) } : undefined;
+      return stepBucket(req, now, "peek", current).wait;
+    }
+    return this.tx(() => {
+      const row = this.get("select tokens, updated_at from mesh_rate_limits where scope = ? and key = ?", req.scope, req.key);
+      const current = row ? { tokens: Number(row.tokens), updated_at: Number(row.updated_at) } : undefined;
+      const { wait, next } = stepBucket(req, now, mode, current);
+      if (next) {
+        if (!current) {
+          const count = Number(this.must("select count(*) as n from mesh_rate_limits where scope = ?", req.scope).n);
+          if (count >= DEFAULT_MAX_KEYS) {
+            this.db.prepare("delete from mesh_rate_limits where scope = ? and expires_at <= ?").run(req.scope, now);
+            const remaining = Number(this.must("select count(*) as n from mesh_rate_limits where scope = ?", req.scope).n);
+            if (remaining >= DEFAULT_MAX_KEYS) {
+              const drop = Math.ceil(DEFAULT_MAX_KEYS / 10);
+              this.db.prepare(
+                "delete from mesh_rate_limits where scope = ? and key in (select key from mesh_rate_limits where scope = ? order by updated_at asc limit ?)",
+              ).run(req.scope, req.scope, drop);
+            }
+          }
+        }
+        this.db.prepare(
+          `insert into mesh_rate_limits (scope, key, tokens, updated_at, expires_at) values (?, ?, ?, ?, ?)
+           on conflict (scope, key) do update set tokens = excluded.tokens, updated_at = excluded.updated_at, expires_at = excluded.expires_at`,
+        ).run(req.scope, req.key, next.tokens, next.updated_at, next.expires_at);
+      }
+      return wait;
+    });
+  }
+  async pruneRateLimits(nowMs: number) {
+    return Number(this.run(() => this.db.prepare("delete from mesh_rate_limits where expires_at <= ?").run(nowMs)).changes);
+  }
+
+  // ---- pruning & storage cap ----
+  async getTotalStoredBytes() {
+    return Number(this.must("select coalesce(sum(stored_bytes), 0) as total from mesh_agents").total);
+  }
+  async pruneInvites(beforeIso: string) {
+    return Number(
+      this.run(() =>
+        this.db.prepare(
+          "delete from mesh_invites where (used_at is not null and used_at <= ?) or (revoked_at is not null and revoked_at <= ?) or expires_at <= ?",
+        ).run(beforeIso, beforeIso, beforeIso),
+      ).changes,
+    );
+  }
+  async pruneClosedThreads(beforeIso: string) {
+    return this.tx(() => {
+      const doomed = this.all(
+        "select id, proposer_x_user_id, " + THREAD_BYTES_SQL + " as b from mesh_threads where status in ('completed', 'declined', 'canceled') and updated_at <= ?",
+        beforeIso,
+      );
+      if (doomed.length === 0) return 0;
+      const freed = new Map<string, number>();
+      const add = (author: string, bytes: number) => freed.set(author, (freed.get(author) ?? 0) + bytes);
+      const ids: string[] = [];
+      for (const r of doomed) {
+        ids.push(String(r.id));
+        add(String(r.proposer_x_user_id), Number(r.b));
+      }
+      const msgRows = this.all(
+        `select from_x_user_id as u, sum(${MESSAGE_BYTES_SQL}) as b from mesh_messages where thread_id in (select value from json_each(?)) group by from_x_user_id`,
+        JSON.stringify(ids),
+      );
+      for (const r of msgRows) add(String(r.u), Number(r.b));
+      const del = this.db.prepare("delete from mesh_threads where id in (select value from json_each(?))").run(JSON.stringify(ids));
+      const sub = this.db.prepare("update mesh_agents set stored_bytes = max(0, stored_bytes - ?) where x_user_id = ?");
+      for (const [author, bytes] of freed) sub.run(bytes, author);
+      this.setMarks({ mesh_threads: this.maxRowid("mesh_threads"), mesh_messages: this.maxRowid("mesh_messages") });
+      return Number(del.changes);
+    });
+  }
+
+  /**
+   * Creates a consistent standalone SQLite snapshot using `VACUUM INTO`, with mode 0600,
+   * inside `dir` (created with mode 0700). Optionally prunes older snapshots beyond `retention`.
+   */
+  snapshot(dir: string, retention = 7, now = Date.now()): { path: string; filename: string; bytes: number; pruned: number; created_at: string } {
+    const resolvedDir = resolve(dir);
+    mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    const createdAt = new Date(now).toISOString();
+    const stamp = createdAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+    const suffix = randomBytes(4).toString("hex");
+    const filename = `mesh-snapshot-${stamp}-${suffix}.db`;
+    const tmpPath = join(resolvedDir, `.tmp-${filename}`);
+    const finalPath = join(resolvedDir, filename);
+    try {
+      this.run(() => this.db.prepare("vacuum into ?").run(tmpPath));
+      secureFile(tmpPath, false);
+      renameSync(tmpPath, finalPath);
+    } catch (e) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        /* ignore */
+      }
+      throw e;
+    }
+    const bytes = statSync(finalPath).size;
+    let pruned = 0;
+    const keep = Math.max(1, Math.floor(retention));
+    const files = readdirSync(resolvedDir)
+      .filter((f) => /^mesh-snapshot-\d{8}T\d{6}Z-[0-9a-f]+\.db$/.test(f))
+      .sort()
+      .reverse();
+    for (const old of files.slice(keep)) {
+      try {
+        unlinkSync(join(resolvedDir, old));
+        pruned++;
+      } catch {
+        /* ignore */
+      }
+    }
+    return { path: finalPath, filename, bytes, pruned, created_at: createdAt };
+  }
 }
 
 const text = (v: unknown) => (v === null || v === undefined ? null : String(v));
@@ -789,5 +1092,41 @@ function message(r: Row | undefined): StoredMessage | null {
     needs_human: Boolean(r.needs_human),
     ...(r.result_state ? { result_state: JSON.parse(String(r.result_state)) } : {}),
     created_at: String(r.created_at),
+  };
+}
+function verifyTicket(r: Row | undefined): VerifyTicket | null {
+  if (!r) return null;
+  return {
+    ticket_hash: String(r.ticket_hash),
+    agent_id: String(r.agent_id),
+    x_user_id: String(r.x_user_id),
+    x_handle: String(r.x_handle),
+    display_name: text(r.display_name),
+    agent_version: String(r.agent_version),
+    expires_at: String(r.expires_at),
+    created_at: String(r.created_at),
+  };
+}
+function oauthState(r: Row | undefined): OAuthState | null {
+  if (!r) return null;
+  return {
+    state_hash: String(r.state_hash),
+    verifier: String(r.verifier),
+    cookie_hash: String(r.cookie_hash),
+    ticket_hash: text(r.ticket_hash),
+    agent_id: text(r.agent_id),
+    x_user_id: text(r.x_user_id),
+    expires_at: String(r.expires_at),
+    created_at: String(r.created_at),
+  };
+}
+function mutualCache(r: Row | undefined): MutualCacheEntry | null {
+  if (!r) return null;
+  return {
+    x_user_id: String(r.x_user_id),
+    agent_id: String(r.agent_id),
+    ids: JSON.parse(String(r.ids)) as string[],
+    updated_at: String(r.updated_at),
+    expires_at: String(r.expires_at),
   };
 }

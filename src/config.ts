@@ -61,9 +61,23 @@ export interface MeshConfig {
   /**
    * MESH_AGENT_QUOTA_KB: the most bytes one agent may ever have stored (threads it proposed plus
    * messages it sent; Agent.stored_bytes). Unlike writeRate this is kept in the store, so it
-   * survives restarts, and it does not refill: nothing is ever deleted. 0 = no quota.
+   * survives restarts, and it does not refill unless threads are pruned. 0 = no quota.
    */
   agentQuotaBytes: number;
+  /** MESH_TOTAL_STORAGE_CAP_BYTES: hard cap on total stored bytes across the entire mesh. 0 = off. */
+  totalStorageCapBytes: number;
+  /** SQLite snapshot configuration (MESH_SNAPSHOT_DIR, MESH_SNAPSHOT_INTERVAL_MIN, MESH_SNAPSHOT_RETENTION). */
+  snapshot: {
+    dir: string;
+    intervalMs: number;
+    retention: number;
+  };
+  /** Periodic pruning configuration (MESH_PRUNE_INTERVAL_MIN, MESH_PRUNE_INVITE_RETENTION_DAYS, MESH_PRUNE_CLOSED_THREAD_DAYS). */
+  prune: {
+    intervalMs: number;
+    inviteRetentionMs: number;
+    closedThreadRetentionMs: number;
+  };
   /** How long the server remembers the mutual set an agent last supplied. */
   mutualTtlMs: number;
   /**
@@ -105,6 +119,8 @@ export const LIMITS = {
   quotaControlReserveBytes: 65_536,
   readDefault: 50,
   readMax: 200,
+  threadsDefault: 100,
+  threadsMax: 100,
 } as const;
 
 function num(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -112,6 +128,14 @@ function num(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   if (raw === undefined || raw === "") return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a positive number (got "${raw}")`);
+  return n;
+}
+
+function nonNegNum(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new Error(`${name} must be a non-negative number (got "${raw}")`);
   return n;
 }
 
@@ -186,6 +210,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
   if (scopes.split(" ").includes("offline.access")) {
     throw new Error("X_OAUTH_SCOPES must not include offline.access: the mesh discards X tokens and never needs a refresh token.");
   }
+  const totalStorageCapBytes = Math.floor(nonNegNum(env, "MESH_TOTAL_STORAGE_CAP_BYTES", 0));
+  const snapshotDir = (env.MESH_SNAPSHOT_DIR ?? "").trim();
+  const snapshotIntervalMs = Math.floor(nonNegNum(env, "MESH_SNAPSHOT_INTERVAL_MIN", 0) * 60_000);
+  const snapshotRetention = Math.max(1, Math.floor(num(env, "MESH_SNAPSHOT_RETENTION", 7)));
+  const pruneIntervalMs = Math.floor(nonNegNum(env, "MESH_PRUNE_INTERVAL_MIN", 60) * 60_000);
+  const inviteRetentionMs = Math.floor(nonNegNum(env, "MESH_PRUNE_INVITE_RETENTION_DAYS", 7) * 86_400_000);
+  const closedThreadRetentionMs = Math.floor(nonNegNum(env, "MESH_PRUNE_CLOSED_THREAD_DAYS", 90) * 86_400_000);
   return {
     publicUrl,
     allowedOrigins: allowedOrigins(env, publicUrl),
@@ -210,6 +241,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
     mutualIpRate: { capacity: mutualIdsPerDayPerIp, refillPerSec: mutualIdsPerDayPerIp / 86_400 },
     writeRate: { capacity: writeBytesPerDay, refillPerSec: writeBytesPerDay / 86_400 },
     agentQuotaBytes,
+    totalStorageCapBytes,
+    snapshot: { dir: snapshotDir, intervalMs: snapshotIntervalMs, retention: snapshotRetention },
+    prune: { intervalMs: pruneIntervalMs, inviteRetentionMs, closedThreadRetentionMs },
     mutualTtlMs: num(env, "MESH_MUTUAL_TTL_HOURS", 24) * 3_600_000,
     trustProxy: env.MESH_TRUST_PROXY === "fly" ? "fly" : env.MESH_TRUST_PROXY === "1",
     adminToken,
@@ -236,6 +270,9 @@ export function testConfig(over: Partial<MeshConfig> = {}): MeshConfig {
     mutualIpRate: { capacity: 1_000_000_000, refillPerSec: 1_000_000 },
     writeRate: { capacity: 1_000_000_000, refillPerSec: 1_000_000 },
     agentQuotaBytes: 0,
+    totalStorageCapBytes: 0,
+    snapshot: { dir: "", intervalMs: 0, retention: 7 },
+    prune: { intervalMs: 0, inviteRetentionMs: 7 * 86_400_000, closedThreadRetentionMs: 90 * 86_400_000 },
     mutualTtlMs: 24 * 3_600_000,
     trustProxy: false,
     adminToken: "",

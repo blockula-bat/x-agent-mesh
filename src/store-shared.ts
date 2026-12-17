@@ -10,7 +10,14 @@ export function sameHash(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-export type StoreErrorCode = "invite_unavailable" | "stale_thread" | "stale_agent" | "handle_taken" | "x_user_id_taken" | "quota_exceeded";
+export type StoreErrorCode =
+  | "invite_unavailable"
+  | "stale_thread"
+  | "stale_agent"
+  | "handle_taken"
+  | "x_user_id_taken"
+  | "quota_exceeded"
+  | "storage_cap_exceeded";
 
 /**
  * A write the store refused for a reason the caller can act on. Every other database failure stays
@@ -20,7 +27,7 @@ export class StoreError extends Error {
   constructor(
     public code: StoreErrorCode,
     message: string,
-    /** quota_exceeded: what the author had stored, what the refused row needed, and the limit given. */
+    /** quota_exceeded / storage_cap_exceeded: what was stored, what the refused row needed, and the limit given. */
     public usage?: { usedBytes: number; neededBytes: number; limitBytes: number },
   ) {
     super(message);
@@ -35,6 +42,8 @@ export const handleTaken = () => new StoreError("handle_taken", "This x_handle i
 export const xUserIdTaken = () => new StoreError("x_user_id_taken", "This x_user_id is already registered.");
 export const quotaExceeded = (usedBytes: number, neededBytes: number, limitBytes: number) =>
   new StoreError("quota_exceeded", "This agent's storage quota is used up.", { usedBytes, neededBytes, limitBytes });
+export const storageCapExceeded = (usedBytes: number, neededBytes: number, limitBytes: number) =>
+  new StoreError("storage_cap_exceeded", "The mesh total storage cap has been reached.", { usedBytes, neededBytes, limitBytes });
 
 // ---- stored bytes ----
 //
@@ -57,11 +66,16 @@ export const threadBytes = (t: { goal: string; participants: string[] }): number
 
 export const messageBytes = (message: Record<string, unknown>): number => Buffer.byteLength(JSON.stringify(message)) + MESSAGE_OVERHEAD_BYTES;
 
-/** Passed with a write that must respect a quota. */
+/** Passed with a write that must respect a quota or total storage cap. */
 export interface WriteOptions {
   /**
    * Refuse the write (StoreError `quota_exceeded`) when the author's stored_bytes plus this row
    * would be more than this. Checked in the same step as the write. Omitted: no limit.
    */
   limitBytes?: number;
+  /**
+   * Refuse the write (StoreError `storage_cap_exceeded`) when total stored_bytes across all agents
+   * plus this row would exceed this cap. Checked in the same step as the write. Omitted: no cap.
+   */
+  totalLimitBytes?: number;
 }

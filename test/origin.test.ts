@@ -131,7 +131,7 @@ describe("a foreign Origin is refused on /mcp and /a2a", () => {
   it("with 403 and a JSON-RPC error, before the key is looked at or anything is run", async () => {
     const { mesh, base } = await setup();
     const key = (await tool(base, "register_agent", reg("1", "alice"))).body.api_key as string;
-    const failed = () => ((mesh as any).authFailLimiter.buckets as Map<string, unknown>).size;
+    const failed = () => (((mesh.store as any).rateBuckets as Map<string, Map<string, unknown>>).get("auth_fail")?.size ?? 0);
     for (const origin of FOREIGN) {
       // Unauthenticated, with a valid key, and with a bad key: the answer is the same.
       for (const k of [undefined, key, "xam_wrong"]) {

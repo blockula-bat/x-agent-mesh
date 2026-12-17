@@ -55,8 +55,8 @@ async function registered(mesh: Mesh, id = "1", handle = "alice") {
 }
 
 const verified = async (s: Setup, id = "1") => (await s.mesh.store.getAgentByXUserId(id))?.x_verified;
-const pendingOf = (mesh: Mesh) => (mesh.xauth as any).pending as Map<string, { verifier: string; cookieHash: string; expires: number; bound?: unknown }>;
-const ticketsOf = (mesh: Mesh) => (mesh.xauth as any).tickets as Map<string, unknown>;
+const pendingOf = (mesh: Mesh) => (mesh.store as any).oauthStates as Map<string, { verifier: string; cookie_hash: string; expires_at: string; ticket_hash: string | null }>;
+const ticketsOf = (mesh: Mesh) => (mesh.store as any).verifyTickets as Map<string, unknown>;
 const s256 = (v: string) => createHash("sha256").update(v).digest("base64url");
 const tokenCalls = () => x.calls.filter((c) => c.url.endsWith("/oauth2/token"));
 
@@ -573,19 +573,19 @@ describe("limits on sign-in starts and on what is kept in memory", () => {
     expect(owner.status).toBe(302);
     // 5000 anonymous starts from 5000 addresses (straight into the handler: the HTTP path is the same code).
     for (let i = 0; i < 5000; i++) {
-      expect(mesh.xauth.login(new URLSearchParams(), `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`).status).toBe(302);
+      expect((await mesh.xauth.login(new URLSearchParams(), `10.${(i >> 16) & 255}.${(i >> 8) & 255}.${i & 255}`)).status).toBe(302);
       expect(pendingOf(mesh).size).toBeLessThanOrEqual(2000);
     }
     expect(pendingOf(mesh).size).toBe(2000);
-    expect([...pendingOf(mesh).values()].filter((p) => p.bound)).toHaveLength(1);
+    expect([...pendingOf(mesh).values()].filter((p) => p.ticket_hash)).toHaveLength(1);
     expect((await callback(base, { code: "c", state: owner.state }, owner.cookie)).status).toBe(200);
     expect((await mesh.store.getAgentByXUserId("1"))!.x_verified).toBe(true);
 
     // Expired sign-ins are swept before anything live is dropped.
-    mesh.xauth.login(new URLSearchParams(), "10.9.9.8"); // back to 2000
+    await mesh.xauth.login(new URLSearchParams(), "10.9.9.8"); // back to 2000
     expect(pendingOf(mesh).size).toBe(2000);
     t += STATE_TTL_MS + 1;
-    mesh.xauth.login(new URLSearchParams(), "10.9.9.9");
+    await mesh.xauth.login(new URLSearchParams(), "10.9.9.9");
     expect(pendingOf(mesh).size).toBe(1);
   });
 
@@ -595,7 +595,7 @@ describe("limits on sign-in starts and on what is kept in memory", () => {
     const ticket = new URLSearchParams({ ticket: new URL(a.verifyUrl).searchParams.get("ticket")! });
     const states: string[] = [];
     for (let i = 0; i < 2003; i++) {
-      const out = mesh.xauth.login(ticket, `10.1.${(i >> 8) & 255}.${i & 255}`);
+      const out = await mesh.xauth.login(ticket, `10.1.${(i >> 8) & 255}.${i & 255}`);
       states.push(new URL(out.headers.Location!).searchParams.get("state")!);
     }
     const kept = pendingOf(mesh);
@@ -610,21 +610,21 @@ describe("limits on sign-in starts and on what is kept in memory", () => {
     let t = 1_800_000_000_000;
     const mesh = newMesh({ xOAuth }, () => t);
     const agent = (i: number): Agent => ({ id: `agent-${i}`, x_user_id: String(i), x_handle: `h${i}`, agent_card_url: null, display_name: null, owner_opt_in: true, opted_in_at: null, x_verified: false, api_key_hash: null, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: "", updated_at: "" });
-    for (let i = 0; i < 50; i++) mesh.xauth.issueVerifyUrl(agent(1)); // re-issuing replaces
+    for (let i = 0; i < 50; i++) await mesh.xauth.issueVerifyUrl(agent(1)); // re-issuing replaces
     expect(ticketsOf(mesh).size).toBe(1);
-    const first = mesh.xauth.issueVerifyUrl(agent(2));
+    const first = await mesh.xauth.issueVerifyUrl(agent(2));
     for (let i = 3; i < 10_050; i++) {
-      mesh.xauth.issueVerifyUrl(agent(i));
+      await mesh.xauth.issueVerifyUrl(agent(i));
       expect(ticketsOf(mesh).size).toBeLessThanOrEqual(10_000);
     }
     expect(ticketsOf(mesh).size).toBe(10_000);
-    expect(((mesh.xauth as any).ticketOf as Map<string, string>).size).toBe(10_000);
+    expect(((mesh.store as any).verifyTicketOf as Map<string, string>).size).toBe(10_000);
     // The oldest links were dropped and no longer start a sign-in.
-    expect(mesh.xauth.login(new URL(first).searchParams, "10.0.0.1").status).toBe(400);
+    expect((await mesh.xauth.login(new URL(first).searchParams, "10.0.0.1")).status).toBe(400);
     // Long-expired links are swept before live ones are dropped.
     t += TICKET_TTL_MS + STATE_TTL_MS + 1;
-    const live = mesh.xauth.issueVerifyUrl(agent(99_999));
+    const live = await mesh.xauth.issueVerifyUrl(agent(99_999));
     expect(ticketsOf(mesh).size).toBe(1);
-    expect(mesh.xauth.login(new URL(live).searchParams, "10.0.0.2").status).toBe(302);
+    expect((await mesh.xauth.login(new URL(live).searchParams, "10.0.0.2")).status).toBe(302);
   });
 });

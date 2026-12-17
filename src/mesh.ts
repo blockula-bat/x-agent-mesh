@@ -2,12 +2,13 @@
 // Nothing in here posts to X, sends a DM or moves money: the server only stores coordination
 // state and hands text back to the calling agent, whose owner decides what happens next.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { dirname, join } from "node:path";
 import { LIMITS, type MeshConfig } from "./config.js";
-import { RateLimiter } from "./ratelimit.js";
+import { StoredLimiter } from "./ratelimit.js";
 import { sameHash } from "./store-shared.js";
-import { messageBytes, participation, StoreError, threadBytes, type Agent, type AgentPatch, type Invite, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
+import { messageBytes, participation, SqliteStore, StoreError, threadBytes, type Agent, type AgentPatch, type Invite, type MessageCursor, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
-import { UNVERIFIED_NOTE, XAuth } from "./xauth.js";
+import { STATE_TTL_MS, UNVERIFIED_NOTE, XAuth } from "./xauth.js";
 
 export type MeshErrorCode = "unauthorized" | "forbidden" | "not_found" | "invalid" | "conflict" | "rate_limited" | "quota_exceeded";
 
@@ -92,19 +93,56 @@ function participates(t: Thread, id: string) {
   return t.participants.includes(id) && !t.declined_by.includes(id) && !t.left_by.includes(id);
 }
 
+export interface PruneSummary {
+  invites: number;
+  tickets: number;
+  oauthStates: number;
+  mutuals: number;
+  rateLimits: number;
+  threads: number;
+}
+
+export function encodeThreadCursor(t: Pick<Thread, "updated_at" | "id">): string {
+  return Buffer.from(JSON.stringify({ v: 1, u: t.updated_at, i: t.id })).toString("base64url");
+}
+
+export function decodeThreadCursor(raw: string): { updated_at: string; id: string } {
+  try {
+    if (!raw || raw.length > 512) throw new Error();
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
+    if (parsed?.v !== 1 || typeof parsed.u !== "string" || typeof parsed.i !== "string") throw new Error();
+    if (!Number.isFinite(Date.parse(parsed.u)) || !UUID.test(parsed.i)) throw new Error();
+    return { updated_at: parsed.u, id: parsed.i };
+  } catch {
+    throw new MeshError("invalid", "Invalid pagination cursor.");
+  }
+}
+
+export function encodeMessageCursor(m: Pick<StoredMessage, "created_at" | "id">): string {
+  return Buffer.from(JSON.stringify({ v: 1, c: m.created_at, i: m.id })).toString("base64url");
+}
+
+export function decodeMessageCursor(raw: string): MessageCursor {
+  try {
+    if (!raw || raw.length > 512) throw new Error();
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
+    if (parsed?.v !== 1 || typeof parsed.c !== "string" || typeof parsed.i !== "string") throw new Error();
+    if (!Number.isFinite(Date.parse(parsed.c)) || !UUID.test(parsed.i)) throw new Error();
+    return { created_at: parsed.c, id: parsed.i };
+  } catch {
+    throw new MeshError("invalid", "Invalid pagination cursor.");
+  }
+}
+
 export class Mesh {
-  private agentLimiter: RateLimiter;
-  private ipLimiter: RateLimiter;
-  private authFailLimiter: RateLimiter;
-  /** The mutual set each agent last supplied (x_user_id → ids), kept for cfg.mutualTtlMs. In memory: lost on restart. */
-  private mutuals = new Map<string, { agentId: string; ids: Set<string>; at: number }>();
-  /** The number of ids held across all of `mutuals`. */
-  private mutualIds = 0;
-  /** Bytes each agent may still store (cfg.writeRate). */
-  private writeLimiter: RateLimiter;
+  private agentLimiter: StoredLimiter;
+  private ipLimiter: StoredLimiter;
+  private authFailLimiter: StoredLimiter;
+  /** Bytes each agent may still store (cfg.writeRate), persisted in store. */
+  private writeLimiter: StoredLimiter;
   /** New ids each agent (cfg.mutualRate) and each client address (cfg.mutualIpRate) may still check for agents. */
-  private mutualLimiter: RateLimiter;
-  private mutualIpLimiter: RateLimiter;
+  private mutualLimiter: StoredLimiter;
+  private mutualIpLimiter: StoredLimiter;
   /** Sign in with X: verification tickets and the OAuth flow behind /auth/x/*. */
   readonly xauth: XAuth;
 
@@ -113,12 +151,12 @@ export class Mesh {
     public cfg: MeshConfig,
     readonly now: () => number = Date.now,
   ) {
-    this.agentLimiter = new RateLimiter(cfg.agentRate, now);
-    this.ipLimiter = new RateLimiter(cfg.ipRate, now);
-    this.authFailLimiter = new RateLimiter({ capacity: 30, refillPerSec: 0.5 }, now);
-    this.writeLimiter = new RateLimiter(cfg.writeRate, now);
-    this.mutualLimiter = new RateLimiter(cfg.mutualRate, now);
-    this.mutualIpLimiter = new RateLimiter(cfg.mutualIpRate, now);
+    this.agentLimiter = new StoredLimiter(store, "agent", cfg.agentRate, now);
+    this.ipLimiter = new StoredLimiter(store, "register_ip", cfg.ipRate, now);
+    this.authFailLimiter = new StoredLimiter(store, "auth_fail", { capacity: 30, refillPerSec: 0.5 }, now);
+    this.writeLimiter = new StoredLimiter(store, "write", cfg.writeRate, now);
+    this.mutualLimiter = new StoredLimiter(store, "mutual", cfg.mutualRate, now);
+    this.mutualIpLimiter = new StoredLimiter(store, "mutual_ip", cfg.mutualIpRate, now);
     this.xauth = new XAuth(store, cfg, now);
   }
 
@@ -127,23 +165,26 @@ export class Mesh {
    * per-key request limit bounds how often an agent writes, not how much: this bounds the disk one
    * key can fill.
    */
-  private charge(self: Agent, bytes: number) {
-    const wait = this.writeLimiter.take(self.id, bytes + WRITE_OVERHEAD_BYTES);
+  private async charge(self: Agent, bytes: number) {
+    const wait = await this.writeLimiter.take(self.id, bytes + WRITE_OVERHEAD_BYTES);
     if (wait > 0) throw new MeshError("rate_limited", `This agent has stored as much as it may for now. Wait ${wait} seconds before writing again; do not retry in a loop.`, wait);
   }
 
   // ---- storage quota ----
   //
-  // The write budget above is a rate, kept in memory. The quota is a total, kept by the store in
-  // Agent.stored_bytes: it survives restarts and never refills. Every write path goes through
-  // `admit` before it changes anything (so a refused write leaves no half-done state), and passes
-  // the same limit to the store, which checks it again in the same step as the insert (so
-  // concurrent writes cannot slip past together).
+  // The write budget above is a rate, persisted in the store. The quota is a total, kept by the store in
+  // Agent.stored_bytes: it survives restarts and only drops when old closed threads are pruned. Every
+  // write path goes through `admit` before it changes anything (so a refused write leaves no half-done
+  // state), and passes the same limits to the store, which checks them again in the same step as the insert.
 
   /** The most `stored_bytes` a write may leave the agent at, or undefined when there is no quota. `control`: see LIMITS.quotaControlReserveBytes. */
   private quotaLimit(self: Agent, control = false): number | undefined {
     const quota = self.quota_bytes ?? this.cfg.agentQuotaBytes;
     return quota > 0 ? quota + (control ? LIMITS.quotaControlReserveBytes : 0) : undefined;
+  }
+
+  private totalStorageLimit(): number | undefined {
+    return this.cfg.totalStorageCapBytes > 0 ? this.cfg.totalStorageCapBytes : undefined;
   }
 
   private quotaError(self: Agent, usedBytes: number): MeshError {
@@ -157,34 +198,52 @@ export class Mesh {
     );
   }
 
+  private storageCapError(usedBytes: number, capBytes: number): MeshError {
+    const kb = (n: number) => Math.ceil(n / 1024);
+    return new MeshError(
+      "quota_exceeded",
+      `This mesh has reached its total storage cap (${kb(usedBytes)} KB stored, cap ${kb(capBytes)} KB). Nothing was stored. Contact the mesh operator.`,
+      undefined,
+      { total_used_bytes: usedBytes, total_cap_bytes: capBytes },
+    );
+  }
+
   /** What an agent has stored and may store; `quota_bytes` is null when the mesh has no quota. */
   storage(self: Agent): { used_bytes: number; quota_bytes: number | null } {
     return { used_bytes: Number(self.stored_bytes) || 0, quota_bytes: this.quotaLimit(self) ?? null };
   }
 
-  /** Refuses, before anything is changed, a write of `bytes` stored bytes that would take `self` past its quota. Returns the limit to pass to the store. */
-  private admit(self: Agent, bytes: number, control = false): number | undefined {
-    const limit = this.quotaLimit(self, control);
+  /** Refuses, before anything is changed, a write of `bytes` stored bytes that would take `self` past its quota or the mesh past its total cap. */
+  private async admit(self: Agent, bytes: number, control = false): Promise<{ limitBytes?: number; totalLimitBytes?: number }> {
+    const limitBytes = this.quotaLimit(self, control);
     const used = Number(self.stored_bytes) || 0;
-    if (limit !== undefined && used + bytes > limit) throw this.quotaError(self, used);
-    return limit;
+    if (limitBytes !== undefined && used + bytes > limitBytes) throw this.quotaError(self, used);
+    const totalLimitBytes = this.totalStorageLimit();
+    if (totalLimitBytes !== undefined) {
+      const totalUsed = await this.store.getTotalStoredBytes();
+      if (totalUsed + bytes > totalLimitBytes) throw this.storageCapError(totalUsed, totalLimitBytes);
+    }
+    return { limitBytes, totalLimitBytes };
   }
 
-  /** Runs a store write, turning the store's own quota refusal (a concurrent write got there first) into the same error `admit` gives. */
+  /** Runs a store write, turning the store's own quota/cap refusal (a concurrent write got there first) into the same error `admit` gives. */
   private async stored<T>(self: Agent, write: () => Promise<T>): Promise<T> {
     try {
       return await write();
     } catch (e) {
       if (e instanceof StoreError && e.code === "stale_agent") throw new MeshError("conflict", "A registration changed. Retry with the current key and participants.");
       if (e instanceof StoreError && e.code === "quota_exceeded") throw this.quotaError(self, e.usage?.usedBytes ?? 0);
+      if (e instanceof StoreError && e.code === "storage_cap_exceeded") {
+        throw this.storageCapError(e.usage?.usedBytes ?? 0, e.usage?.limitBytes ?? this.cfg.totalStorageCapBytes);
+      }
       throw e;
     }
   }
 
   // ---- auth and limits ----
 
-  private limit(limiter: RateLimiter, key: string, what: string) {
-    const wait = limiter.take(key);
+  private async limit(limiter: StoredLimiter, key: string, what: string) {
+    const wait = await limiter.take(key);
     if (wait > 0) throw new MeshError("rate_limited", `Rate limit reached for ${what}. Wait ${wait} seconds before trying again; do not retry in a loop.`, wait);
   }
 
@@ -192,7 +251,7 @@ export class Mesh {
   async auth(ctx: CallContext): Promise<Agent> {
     const agent = ctx.apiKey ? await this.store.getAgentByKeyHash(sha256(ctx.apiKey)) : null;
     if (!agent) {
-      this.limit(this.authFailLimiter, ctx.ip, "failed authentication from this address");
+      await this.limit(this.authFailLimiter, ctx.ip, "failed authentication from this address");
       throw new MeshError(
         "unauthorized",
         ctx.apiKey
@@ -201,14 +260,14 @@ export class Mesh {
       );
     }
     if (agent.ban_reason) throw new MeshError("forbidden", "This agent is banned.");
-    this.limit(this.agentLimiter, agent.id, "this agent");
+    await this.limit(this.agentLimiter, agent.id, "this agent");
     return agent;
   }
 
   // ---- registration ----
 
   async register(ctx: CallContext, input: RegisterInput, auth: RegisterAuth = {}) {
-    this.limit(this.ipLimiter, ctx.ip, "registrations from this address");
+    await this.limit(this.ipLimiter, ctx.ip, "registrations from this address");
     // Check ownership inside the same queue as the claim and write. A current key authorizes
     // rotation only for its own registration, even if the caller also supplied an invite.
     return this.serial(() => this.registerChecked(ctx, input, auth));
@@ -293,8 +352,8 @@ export class Mesh {
         : rotating ? await this.store.updateAgent(existing.x_user_id, fields, existing.updated_at, registration)
         : await this.store.reclaimAgent(existing.x_user_id, row, existing.updated_at, registration);
       if (!agent) throw idTaken();
-      if (existing) this.xauth.invalidate(existing.id);
-      if (holder && holderBlocks) this.xauth.invalidate(holder.id);
+      if (existing) await this.xauth.invalidate(existing.id);
+      if (holder && holderBlocks) await this.xauth.invalidate(holder.id);
       return { agent, apiKey, rotated: rotating, reclaimed: reclaim };
     } catch (e) {
       if (e instanceof StoreError) {
@@ -316,8 +375,8 @@ export class Mesh {
       x_verified: false, x_handle: `~unlinked-${self.id}`, owner_opt_in: false, opted_in_at: null,
       created_at: new Date(this.now()).toISOString(),
     }, self.updated_at));
-    this.xauth.invalidate(self.id);
-    this.forgetMutuals(self.x_user_id);
+    await this.xauth.invalidate(self.id);
+    await this.forgetMutuals(self.x_user_id);
     return { agent_id: self.id, x_verified: false, x_handle: null };
   }
 
@@ -383,7 +442,7 @@ export class Mesh {
         await this.audit(ctx, "agent.rotate-key", a.id);
         const key = "xam_" + randomBytes(32).toString("base64url");
         await update({ api_key_hash: sha256(key), ...(!a.x_verified ? { created_at: new Date(this.now()).toISOString() } : {}) });
-        this.xauth.invalidate(a.id);
+        await this.xauth.invalidate(a.id);
         return { agent_id: a.id, api_key: key };
       }
       case "revoke-key":
@@ -396,9 +455,88 @@ export class Mesh {
       default:
         throw new MeshError("not_found", "Unknown operator action.");
     }
-    this.xauth.invalidate(a.id);
-    this.forgetMutuals(a.x_user_id);
+    await this.xauth.invalidate(a.id);
+    await this.forgetMutuals(a.x_user_id);
     return { agent_id: a.id, key_active: false };
+  }
+
+  // ---- durability & pruning ----
+
+  /** Runs one pruning pass across expired invites, ephemeral state, and old closed threads. */
+  async prune(): Promise<PruneSummary> {
+    const t = this.now();
+    const nowIso = new Date(t).toISOString();
+    const inviteBefore = new Date(t - this.cfg.prune.inviteRetentionMs).toISOString();
+    const ticketBefore = new Date(t - STATE_TTL_MS).toISOString();
+    const invites = await this.store.pruneInvites(inviteBefore);
+    const tickets = await this.store.pruneVerifyTickets(ticketBefore);
+    const oauthStates = await this.store.pruneOAuthStates(nowIso);
+    const mutuals = await this.store.pruneMutualCache(nowIso);
+    const rateLimits = await this.store.pruneRateLimits(t);
+    const threads =
+      this.cfg.prune.closedThreadRetentionMs > 0
+        ? await this.store.pruneClosedThreads(new Date(t - this.cfg.prune.closedThreadRetentionMs).toISOString())
+        : 0;
+    return { invites, tickets, oauthStates, mutuals, rateLimits, threads };
+  }
+
+  async triggerPrune(ctx: CallContext) {
+    this.requireOperator(ctx);
+    await this.audit(ctx, "db.prune", "db");
+    const pruned = await this.prune();
+    return { ok: true, pruned };
+  }
+
+  /** Resolves the snapshot directory: configured MESH_SNAPSHOT_DIR, or <dirname(db)>/snapshots for file-backed SQLite. */
+  snapshotDir(): string | null {
+    if (this.cfg.snapshot.dir) return this.cfg.snapshot.dir;
+    if (this.store instanceof SqliteStore && this.store.path !== ":memory:") return join(dirname(this.store.path), "snapshots");
+    return null;
+  }
+
+  async triggerSnapshot(ctx: CallContext) {
+    this.requireOperator(ctx);
+    if (!(this.store instanceof SqliteStore)) {
+      throw new MeshError("invalid", "Snapshots are only supported when using the SQLite store.");
+    }
+    const dir = this.snapshotDir();
+    if (!dir) throw new MeshError("invalid", "Set MESH_SNAPSHOT_DIR to take snapshots of an in-memory SQLite database.");
+    await this.audit(ctx, "db.snapshot", "db");
+    const snap = this.store.snapshot(dir, this.cfg.snapshot.retention, this.now());
+    return { ok: true, filename: snap.filename, bytes: snap.bytes, pruned: snap.pruned, created_at: snap.created_at };
+  }
+
+  /** Starts periodic pruning and SQLite snapshot timers (unref'd). Returns a stop() callback. */
+  startMaintenance(): () => void {
+    const timers: NodeJS.Timeout[] = [];
+    if (this.cfg.prune.intervalMs > 0) {
+      const timer = setInterval(() => {
+        void this.prune().catch(() => {
+          console.error("[x-agent-mesh] periodic prune failed");
+        });
+      }, this.cfg.prune.intervalMs);
+      timer.unref();
+      timers.push(timer);
+    }
+    if (this.cfg.snapshot.intervalMs > 0 && this.store instanceof SqliteStore) {
+      const dir = this.snapshotDir();
+      if (dir) {
+        const store = this.store;
+        const timer = setInterval(() => {
+          try {
+            const snap = store.snapshot(dir, this.cfg.snapshot.retention, this.now());
+            console.error(`[x-agent-mesh] sqlite snapshot: ${snap.filename} (${Math.ceil(snap.bytes / 1024)} KB, pruned ${snap.pruned})`);
+          } catch {
+            console.error("[x-agent-mesh] periodic sqlite snapshot failed");
+          }
+        }, this.cfg.snapshot.intervalMs);
+        timer.unref();
+        timers.push(timer);
+      }
+    }
+    return () => {
+      for (const t of timers) clearInterval(t);
+    };
   }
 
   inviteStatus(i: Invite): InviteStatus {
@@ -471,41 +609,36 @@ export class Mesh {
     return !a.ban_reason && a.owner_opt_in && (!this.cfg.requireVerified || a.x_verified);
   }
 
-  private forgetMutuals(xUserId: string) {
-    const m = this.mutuals.get(xUserId);
-    if (!m) return;
-    this.mutualIds -= m.ids.size;
-    this.mutuals.delete(xUserId);
+  private async forgetMutuals(xUserId: string) {
+    await this.store.deleteMutualCache(xUserId);
   }
 
   /**
-   * Bounded two ways: at most MAX_MUTUAL_SETS agents, and at most LIMITS.mutualIdsTotal ids in all
-   * (a set can hold 10,000, so the entry count alone would allow gigabytes). When over, expired
-   * sets go first, then the least recently supplied. An agent whose set was dropped is simply told
-   * to call list_mutual_agents again.
+   * Persists the caller's mutual set in the store, bounded by MAX_MUTUAL_SETS and
+   * LIMITS.mutualIdsTotal. Expired sets are dropped first, then the oldest.
    */
-  private rememberMutuals(self: Agent, ids: Set<string>) {
-    const xUserId = self.x_user_id;
+  private async rememberMutuals(self: Agent, ids: Set<string>) {
     const t = this.now();
-    this.forgetMutuals(xUserId);
-    const over = () => this.mutuals.size >= MAX_MUTUAL_SETS || this.mutualIds + ids.size > LIMITS.mutualIdsTotal;
-    if (over()) {
-      for (const [k, v] of this.mutuals) if (t - v.at > this.cfg.mutualTtlMs) this.forgetMutuals(k);
-      while (this.mutuals.size > 0 && over()) this.forgetMutuals(this.mutuals.keys().next().value as string);
-    }
-    this.mutuals.set(xUserId, { agentId: self.id, ids, at: t });
-    this.mutualIds += ids.size;
+    await this.store.putMutualCache(
+      {
+        x_user_id: self.x_user_id,
+        agent_id: self.id,
+        ids: [...ids],
+        updated_at: new Date(t).toISOString(),
+        expires_at: new Date(t + this.cfg.mutualTtlMs).toISOString(),
+      },
+      { maxSets: MAX_MUTUAL_SETS, maxIdsTotal: LIMITS.mutualIdsTotal, nowIso: new Date(t).toISOString() },
+    );
   }
 
-  private rememberedMutuals(self: Agent): Set<string> | null {
-    const xUserId = self.x_user_id;
-    const m = this.mutuals.get(xUserId);
-    if (!m || m.agentId !== self.id) return null;
-    if (this.now() - m.at > this.cfg.mutualTtlMs) {
-      this.forgetMutuals(xUserId);
+  private async rememberedMutuals(self: Agent): Promise<Set<string> | null> {
+    const m = await this.store.getMutualCache(self.x_user_id);
+    if (!m || m.agent_id !== self.id) return null;
+    if (this.now() > Date.parse(m.expires_at)) {
+      await this.forgetMutuals(self.x_user_id);
       return null;
     }
-    return m.ids;
+    return new Set(m.ids);
   }
 
   private intersect(self: Agent, followerIds: string[], followingIds: string[]): Set<string> {
@@ -522,17 +655,20 @@ export class Mesh {
    * list again is free and a real list that changed a little costs a little, while walking through
    * lists of other people's ids runs out. Taken before anything is remembered or looked up.
    */
-  private chargeMutuals(self: Agent, ids: Set<string>, ip: string | undefined) {
-    const previous = this.rememberedMutuals(self);
+  private async chargeMutuals(self: Agent, ids: Set<string>, ip: string | undefined) {
+    const previous = await this.rememberedMutuals(self);
     let fresh = 0;
     for (const id of ids) if (!previous?.has(id)) fresh++;
     if (fresh === 0) return;
     // Both budgets are looked at before either is charged: an agent that is over its own budget
     // must not be able to drain its address's budget (shared with other agents) by retrying.
-    const wait = Math.max(this.mutualLimiter.peek(self.id, fresh), ip === undefined ? 0 : this.mutualIpLimiter.peek(ip, fresh));
+    const wait = Math.max(
+      await this.mutualLimiter.peek(self.id, fresh),
+      ip === undefined ? 0 : await this.mutualIpLimiter.peek(ip, fresh),
+    );
     if (wait === 0) {
-      this.mutualLimiter.take(self.id, fresh);
-      if (ip !== undefined) this.mutualIpLimiter.take(ip, fresh);
+      await this.mutualLimiter.take(self.id, fresh);
+      if (ip !== undefined) await this.mutualIpLimiter.take(ip, fresh);
     } else {
       throw new MeshError(
         "rate_limited",
@@ -545,8 +681,8 @@ export class Mesh {
   /** Intersects the two lists, remembers the mutual set for the caller, and returns the opted-in registered agents in it. `ip`: the caller's address, for the per-address budget. */
   async listMutuals(self: Agent, followerIds: string[], followingIds: string[], ip?: string) {
     const ids = this.intersect(self, followerIds, followingIds);
-    this.chargeMutuals(self, ids, ip);
-    this.rememberMutuals(self, ids);
+    await this.chargeMutuals(self, ids, ip);
+    await this.rememberMutuals(self, ids);
     // On a verified-only mesh an unverified caller is shown nobody (README: it "cannot see mutuals"):
     // otherwise any invited key could look up which X ids have agents here before proving who it is.
     const callerUnverified = this.cfg.requireVerified && !self.x_verified;
@@ -574,10 +710,10 @@ export class Mesh {
     let mutualIds: Set<string> | null;
     if (lists) {
       mutualIds = this.intersect(self, lists.followerIds, lists.followingIds);
-      this.chargeMutuals(self, mutualIds, ip);
-      this.rememberMutuals(self, mutualIds);
+      await this.chargeMutuals(self, mutualIds, ip);
+      await this.rememberMutuals(self, mutualIds);
     } else {
-      mutualIds = this.rememberedMutuals(self);
+      mutualIds = await this.rememberedMutuals(self);
     }
     if (!mutualIds) {
       throw new MeshError("forbidden", "The server has no recent mutual set for you. Call list_mutual_agents with your owner's follower and following IDs first (remembered for a limited time), or pass follower_ids and following_ids here.");
@@ -593,10 +729,10 @@ export class Mesh {
     const row: NewThread = { goal, proposer_x_user_id: self.x_user_id, participants: [self.x_user_id, ...others], accepted_by: [self.x_user_id], status: "proposed" };
     const id = randomUUID();
     const message = this.compose(id, self, { text: goal, messageId });
-    const limitBytes = this.admit(self, threadBytes(row) + messageBytes(message));
-    this.charge(self, 2 * Buffer.byteLength(goal));
+    const limits = await this.admit(self, threadBytes(row) + messageBytes(message));
+    await this.charge(self, 2 * Buffer.byteLength(goal));
     const versions = Object.fromEntries([self, ...agents].map((a) => [a.x_user_id, a.updated_at]));
-    return this.stored(self, () => this.store.insertThread(row, { limitBytes, proposal: { id, message, versions } }));
+    return this.stored(self, () => this.store.insertThread(row, { ...limits, proposal: { id, message, versions } }));
   }
 
   /** The thread, if the caller participates in it (same error whether it's missing or someone else's). */
@@ -606,15 +742,46 @@ export class Mesh {
     return t;
   }
 
-  async threads(self: Agent, status?: ThreadStatus): Promise<Thread[]> {
-    return (await this.store.listThreadsFor(self.x_user_id, status)).filter((t) => participates(t, self.x_user_id));
+  async listThreads(
+    self: Agent,
+    opts: { status?: ThreadStatus; updatedSince?: string; limit?: number; cursor?: string } = {},
+  ): Promise<{ threads: Thread[]; nextCursor: string | null }> {
+    let updatedSince: string | undefined;
+    if (opts.updatedSince !== undefined) {
+      const ms = Date.parse(opts.updatedSince);
+      if (!Number.isFinite(ms)) throw new MeshError("invalid", "updated_since must be a valid ISO-8601 timestamp.");
+      updatedSince = new Date(ms).toISOString();
+    }
+    const cursor = opts.cursor !== undefined ? decodeThreadCursor(opts.cursor) : undefined;
+    const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? LIMITS.threadsDefault)), LIMITS.threadsMax);
+    const rows = (
+      await this.store.listThreadsFor(self.x_user_id, opts.status, { limit: limit + 1, updatedSince, cursor })
+    ).filter((t) => participates(t, self.x_user_id));
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore && page.length > 0 ? encodeThreadCursor(page[page.length - 1]!) : null;
+    return { threads: page, nextCursor };
   }
 
-  async messages(self: Agent, threadId: string, limit: number = LIMITS.readDefault): Promise<{ thread: Thread; messages: StoredMessage[] }> {
+  async threads(self: Agent, status?: ThreadStatus): Promise<Thread[]> {
+    return (await this.listThreads(self, { status })).threads;
+  }
+
+  async messages(
+    self: Agent,
+    threadId: string,
+    limit: number = LIMITS.readDefault,
+    cursor?: string,
+  ): Promise<{ thread: Thread; messages: StoredMessage[]; nextCursor: string | null }> {
     await this.thread(self, threadId);
-    const messages = await this.store.listMessages(threadId, Math.min(Math.max(1, limit), LIMITS.readMax));
+    const before = cursor !== undefined ? decodeMessageCursor(cursor) : undefined;
+    const n = Math.min(Math.max(1, Math.floor(limit)), LIMITS.readMax);
+    const rows = await this.store.listMessages(threadId, n + 1, undefined, before);
+    const hasMore = rows.length > n;
+    const page = hasMore ? rows.slice(1) : rows;
+    const nextCursor = hasMore && page.length > 0 ? encodeMessageCursor(page[0]!) : null;
     // A participant may have left while the history query was in flight.
-    return { thread: await this.thread(self, threadId), messages };
+    return { thread: await this.thread(self, threadId), messages: page, nextCursor };
   }
 
   /** Read, decide, compare-and-set; retried when another participant changed the thread in between. */
@@ -668,9 +835,9 @@ export class Mesh {
       const versions = { [self.x_user_id]: self.updated_at };
       if (input.payee) versions[input.payee.x_user_id] = input.payee.updated_at;
       let charged = false;
-      const receipt = (t: Thread, message: StoredMessage) => {
+      const receipt = async (t: Thread, message: StoredMessage) => {
         // Another process can win after the lookup but before the conditional insert.
-        if (charged && cost !== null && message.id !== id) this.writeLimiter.refund(self.id, cost + WRITE_OVERHEAD_BYTES);
+        if (charged && cost !== null && message.id !== id) await this.writeLimiter.refund(self.id, cost + WRITE_OVERHEAD_BYTES);
         return { thread: { ...t, ...message.result_state }, message };
       };
       for (let attempt = 0; attempt < LIMITS.participants; attempt++) {
@@ -681,16 +848,16 @@ export class Mesh {
         if (!participates(t, self.x_user_id) &&
             !(prior?.kind === "decline" && prior.message.senderAgentId === self.id)) throw new MeshError("not_found", NO_THREAD);
         if (prior) return receipt(t, prior);
-        const limitBytes = this.admit(self, messageBytes(body), control);
+        const limits = await this.admit(self, messageBytes(body), control);
         const patch = decide(t);
         if (!charged && cost !== null) {
-          this.charge(self, cost);
+          await this.charge(self, cost);
           charged = true;
         }
         try {
           const message = await this.stored(self, () => this.store.insertMessage(
             { id, thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: body },
-            { limitBytes, transition: { expected: t.updated_at, patch, versions } },
+            { ...limits, transition: { expected: t.updated_at, patch, versions } },
           ));
           return receipt(t, message);
         } catch (e) {

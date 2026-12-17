@@ -9,7 +9,7 @@ import { LIMITS, normalizeOrigin, xOAuthConfigured } from "./config.js";
 import { buildMcpServer, VERSION } from "./mcp.js";
 import { MeshError, UUID, type CallContext, type Mesh } from "./mesh.js";
 import { StoreError } from "./store.js";
-import { RateLimiter } from "./ratelimit.js";
+import { StoredLimiter } from "./ratelimit.js";
 
 /** The whole request (headers and body) must arrive within this long: bodies are at most 1 MB. */
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -179,9 +179,6 @@ async function handleMcp(mesh: Mesh, ctx: CallContext, req: IncomingMessage, res
 
 const ADMIN_STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, invalid: 400, conflict: 409, rate_limited: 429 };
 
-/** Failed operator logins per address: slows guessing MESH_ADMIN_TOKEN through the admin routes. */
-const adminFailures = new WeakMap<Mesh, RateLimiter>();
-
 function pageNumber(query: URLSearchParams, key: string, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) {
   const value = query.get(key);
   if (value === null) return fallback;
@@ -204,13 +201,18 @@ async function adminBody(req: IncomingMessage): Promise<Record<string, unknown>>
 
 async function handleAdmin(mesh: Mesh, req: IncomingMessage, res: ServerResponse, path: string, ctx: CallContext, query: URLSearchParams) {
   const ip = ctx.ip;
-  let fails = adminFailures.get(mesh);
-  if (!fails) adminFailures.set(mesh, (fails = new RateLimiter({ capacity: 10, refillPerSec: 10 / 3600 }, mesh.now)));
-  const wait = fails.peek(ip);
+  const fails = new StoredLimiter(mesh.store, "admin_fail", { capacity: 10, refillPerSec: 10 / 3600 }, mesh.now);
+  const wait = await fails.peek(ip);
   if (wait > 0) return json(res, 429, { error: "rate_limited", message: "Too many failed operator logins from this address.", retry_after_seconds: wait }, { "Retry-After": String(wait) });
   if (!originAllowed(mesh.cfg.allowedOrigins, req.headers.origin)) return json(res, 403, { error: "forbidden", message: "Origin not allowed" });
   try {
     mesh.requireOperator(ctx);
+    if (path === "/admin/snapshot" && req.method === "POST") {
+      return json(res, 200, await mesh.triggerSnapshot(ctx));
+    }
+    if (path === "/admin/prune" && req.method === "POST") {
+      return json(res, 200, await mesh.triggerPrune(ctx));
+    }
     if (req.method === "GET" && (path === "/admin/agents" || path === "/admin/audit")) {
       const limit = pageNumber(query, "limit", 50, 1, 100);
       if (path === "/admin/agents") return json(res, 200, await mesh.listAgents(ctx, limit, pageNumber(query, "offset", 0, 0, 2_147_483_647)));
@@ -237,7 +239,7 @@ async function handleAdmin(mesh: Mesh, req: IncomingMessage, res: ServerResponse
     if (e instanceof ClientGone) throw e;
     if (e instanceof StoreError && e.code === "stale_agent") return json(res, 409, { error: "conflict", message: "Agent changed. Retry the action." });
     if (e instanceof MeshError) {
-      if (e.code === "unauthorized") fails.take(ip);
+      if (e.code === "unauthorized") await fails.take(ip);
       return json(res, ADMIN_STATUS[e.code] ?? 400, { error: e.code, message: e.message });
     }
     throw e;
@@ -246,10 +248,10 @@ async function handleAdmin(mesh: Mesh, req: IncomingMessage, res: ServerResponse
 
 export function createHttpServer(mesh: Mesh): Server {
   /** Every request except /healthz, per client address, before anything is parsed or looked up. */
-  const limiter = new RateLimiter(mesh.cfg.httpRate, mesh.now);
+  const limiter = new StoredLimiter(mesh.store, "http", mesh.cfg.httpRate, mesh.now);
   /** Agent-card lookups by handle, per client address. */
-  const cardLimiter = new RateLimiter(mesh.cfg.cardRate, mesh.now);
-  const healthLimiter = new RateLimiter({ capacity: 30, refillPerSec: 1 }, mesh.now);
+  const cardLimiter = new StoredLimiter(mesh.store, "card", mesh.cfg.cardRate, mesh.now);
+  const healthLimiter = new StoredLimiter(mesh.store, "health", { capacity: 30, refillPerSec: 1 }, mesh.now);
   const hsts = new URL(mesh.cfg.publicUrl).protocol === "https:";
 
   const server = createServer((req, res) => {
@@ -265,12 +267,12 @@ export function createHttpServer(mesh: Mesh): Server {
         const path = url.pathname.replace(/\/+$/, "") || "/";
         const ip = clientIp(mesh, req);
         if (path === "/healthz" && req.method === "GET") {
-          const wait = healthLimiter.take(ip);
+          const wait = await healthLimiter.take(ip);
           if (wait > 0) return json(res, 429, { error: "rate_limited", retry_after_seconds: wait }, { "Retry-After": String(wait) });
           return json(res, 200, { ok: true, name: "x-agent-mesh", version: VERSION, store: mesh.store.kind, require_verified: mesh.cfg.requireVerified, registration: mesh.cfg.adminToken ? "invite_only" : "open", x_oauth: xOAuthConfigured(mesh.cfg) ? "configured" : "disabled" });
         }
 
-        const wait = limiter.take(ip);
+        const wait = await limiter.take(ip);
         if (wait > 0) {
           // The body (if any) is not read: close the connection instead of draining it.
           const headers = { "Retry-After": String(wait), Connection: "close" };
@@ -306,11 +308,11 @@ export function createHttpServer(mesh: Mesh): Server {
               if (e instanceof ClientGone) throw e;
               return json(res, 413, { error: "invalid" }, { Connection: "close" });
             }
-            out = mesh.xauth.confirm(query, ip, req.headers.cookie, new URLSearchParams(body).get("confirm"));
+            out = await mesh.xauth.confirm(query, ip, req.headers.cookie, new URLSearchParams(body).get("confirm"));
           } else if (req.method !== "GET") {
             return json(res, 405, { error: "method_not_allowed", message: "Open this URL in a browser (GET)." }, { Allow: "GET" });
-          } else if (verification) out = mesh.xauth.preview(query, ip);
-          else if (path === "/auth/x/login") out = mesh.xauth.login(query, ip);
+          } else if (verification) out = await mesh.xauth.preview(query, ip);
+          else if (path === "/auth/x/login") out = await mesh.xauth.login(query, ip);
           else out = await mesh.xauth.callback(query, req.headers.cookie);
           res.writeHead(out.status, { ...out.headers, "Content-Length": Buffer.byteLength(out.body) });
           return res.end(out.body);
@@ -328,7 +330,7 @@ export function createHttpServer(mesh: Mesh): Server {
           }
           // Every lookup counts, found or not, well-formed or not: the answer says whether a handle
           // is registered, so how many handles one address may ask about is bounded.
-          const cardWait = cardLimiter.take(ip);
+          const cardWait = await cardLimiter.take(ip);
           if (cardWait > 0) {
             return json(res, 429, { error: "rate_limited", message: `Too many agent-card lookups from this address. Wait ${cardWait} seconds before trying again; do not retry in a loop.`, retry_after_seconds: cardWait }, { "Retry-After": String(cardWait) });
           }

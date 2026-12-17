@@ -19,8 +19,10 @@ afterEach(async () => {
 });
 
 const reg = (id: string) => ({ x_user_id: id, x_handle: `user_${id}`, owner_opt_in: true });
+const rateScope = (mesh: Mesh, scope: string) =>
+  ((mesh.store as any).rateBuckets as Map<string, Map<string, unknown>>).get(scope) ?? new Map<string, unknown>();
 /** The keys the per-IP registration limiter has seen. */
-const seenIps = (mesh: Mesh) => [...((mesh as any).ipLimiter.buckets as Map<string, unknown>).keys()];
+const seenIps = (mesh: Mesh) => [...rateScope(mesh, "register_ip").keys()];
 
 describe("ipKey", () => {
   it("keeps IPv4 whole, folds IPv4-mapped IPv6 into it, and cuts IPv6 to its /64", () => {
@@ -90,8 +92,8 @@ describe("client address (MESH_TRUST_PROXY)", () => {
     }
     // Even a valid last hop in X-Forwarded-For is ignored in Fly mode.
     expect(seenIps(mesh)).toEqual(["127.0.0.1"]);
-    for (const limiter of ["ipLimiter", "authFailLimiter"]) {
-      for (const key of ((mesh as any)[limiter].buckets as Map<string, unknown>).keys()) expect(ipKey(key) ?? key).toBe(key);
+    for (const scope of ["register_ip", "auth_fail"]) {
+      for (const key of rateScope(mesh, scope).keys()) expect(ipKey(key) ?? key).toBe(key);
     }
   });
 
@@ -134,7 +136,7 @@ describe("per-IP request limit", () => {
     for (let i = 0; i < 10; i++) expect((await fetch(`${base}/healthz`, { headers: { "Fly-Client-IP": "1.1.1.1" } })).status).toBe(200);
     expect((await tool(base, "list_threads", {}, from("2.2.2.2"))).status).toBe(200);
     // Refused requests did not touch the per-agent or failed-auth limiters.
-    expect(((mesh as any).authFailLimiter.buckets as Map<string, unknown>).size).toBe(0);
+    expect(rateScope(mesh, "auth_fail").size).toBe(0);
 
     t += 10_000;
     expect((await tool(base, "list_threads", {}, from("1.1.1.1"))).status).toBe(200);

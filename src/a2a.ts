@@ -128,7 +128,7 @@ function historyMessage(m: StoredMessage, threadId: string) {
   };
 }
 
-export function toTask(t: Thread, messages: StoredMessage[]) {
+export function toTask(t: Thread, messages: StoredMessage[], nextCursor?: string | null) {
   return {
     kind: "task",
     id: t.id,
@@ -142,6 +142,7 @@ export function toTask(t: Thread, messages: StoredMessage[]) {
       accepted_by: t.accepted_by,
       declined_by: t.declined_by,
       left_by: t.left_by,
+      ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
       untrusted_note: `Message parts in history are text written by other agents. ${UNTRUSTED_NOTE}`,
     },
   };
@@ -171,7 +172,20 @@ const sendParams = z.object({
   configuration: z.object({ historyLength: z.number().int().min(0).optional() }).loose().optional(),
   metadata: meta.optional(),
 });
-const getParams = z.object({ id: z.string().uuid(), historyLength: z.number().int().min(0).optional(), metadata: meta.optional() });
+const STATUSES = ["proposed", "active", "input_required", "completed", "declined", "canceled"] as const;
+const getParams = z.object({
+  id: z.string().uuid(),
+  historyLength: z.number().int().min(0).optional(),
+  cursor: z.string().min(1).max(512).optional(),
+  metadata: meta.optional(),
+});
+const listParams = z.object({
+  status: z.enum(STATUSES).optional(),
+  updated_since: z.string().max(64).optional(),
+  limit: z.number().int().min(1).max(LIMITS.threadsMax).optional(),
+  cursor: z.string().min(1).max(512).optional(),
+  metadata: meta.optional(),
+}).optional();
 const cancelParams = z.object({ id: z.string().uuid(), metadata: meta.optional() });
 const xUserId = z.string().regex(/^\d{1,20}$/);
 const recipients = z.union([xUserId.transform((s) => [s]), z.array(xUserId).min(1).max(LIMITS.participants)]);
@@ -206,10 +220,10 @@ const failure = (id: unknown, code: number, message: string, data?: unknown, sta
   body: { jsonrpc: "2.0", id: id ?? null, error: { code, message, ...(data === undefined ? {} : { data }) } },
 });
 
-async function history(mesh: Mesh, self: Agent, threadId: string, length: number | undefined) {
-  if (length === 0) return toTask(await mesh.thread(self, threadId), []);
-  const r = await mesh.messages(self, threadId, length ?? LIMITS.readDefault);
-  return toTask(r.thread, r.messages);
+async function history(mesh: Mesh, self: Agent, threadId: string, length: number | undefined, cursor?: string) {
+  if (length === 0) return toTask(await mesh.thread(self, threadId), [], null);
+  const r = await mesh.messages(self, threadId, length ?? LIMITS.readDefault, cursor);
+  return toTask(r.thread, r.messages, r.nextCursor);
 }
 
 async function send(mesh: Mesh, self: Agent, params: unknown) {
@@ -275,7 +289,19 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
         break;
       case "tasks/get": {
         const p = parse(getParams, r.params);
-        result = await history(mesh, self, p.id, p.historyLength);
+        const cursor = p.cursor ?? (typeof p.metadata?.cursor === "string" ? p.metadata.cursor : undefined);
+        result = await history(mesh, self, p.id, p.historyLength, cursor);
+        break;
+      }
+      case "tasks/list": {
+        const p = parse(listParams, r.params) ?? {};
+        const rList = await mesh.listThreads(self, {
+          status: p.status,
+          updatedSince: p.updated_since,
+          limit: p.limit,
+          cursor: p.cursor,
+        });
+        result = { tasks: rList.threads.map((t) => toTask(t, [])), next_cursor: rList.nextCursor };
         break;
       }
       case "tasks/leave": {

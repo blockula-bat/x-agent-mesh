@@ -176,3 +176,41 @@ it("checks the complete Supabase proposal quota and registration versions in one
   });
   await expect(store.insertThread(t, { proposal })).rejects.toMatchObject({ code: "stale_agent" });
 });
+
+it("supports persisted ephemeral state, pruning, total storage cap, and pagination on SupabaseStore", async () => {
+  const { db, queries } = mockClient([
+    ok(null), // delete prior ticket
+    ok(null), // upsert ticket
+    ok({ ticket_hash: "th" }), // get ticket
+    ok([{ id: "i1" }]), // pruneInvites
+    ok([{ id: "t1" }]), // pruneClosedThreads
+    ok([{ stored_bytes: 900 }, { stored_bytes: 200 }]), // getTotalStoredBytes
+    ok([]), // listThreadsFor with updatedSince + cursor
+    ok([{ id: "m2" }, { id: "m1" }]), // listMessages with before cursor
+  ]);
+  const s = new SupabaseStore(db);
+  await s.putVerifyTicket({
+    ticket_hash: "th", agent_id: "a1", x_user_id: "1", x_handle: "alice",
+    display_name: null, agent_version: "v1", expires_at: "2026-12-18T00:00:00.000Z", created_at: "2026-12-17T00:00:00.000Z",
+  });
+  expect((await s.getVerifyTicket("th"))?.ticket_hash).toBe("th");
+  expect(await s.pruneInvites("2026-12-01T00:00:00.000Z")).toBe(1);
+  expect(await s.pruneClosedThreads("2026-09-01T00:00:00.000Z")).toBe(1);
+  expect(await s.getTotalStoredBytes()).toBe(1100);
+  await s.listThreadsFor("1", undefined, {
+    limit: 10,
+    updatedSince: "2026-12-01T00:00:00.000Z",
+    cursor: { updated_at: "2026-12-10T00:00:00.000Z", id: "00000000-0000-4000-8000-000000000001" },
+  });
+  expect(queries[6]!.calls).toContainEqual(["gte", "updated_at", "2026-12-01T00:00:00.000Z"]);
+  expect(queries[6]!.calls).toContainEqual(["limit", 10]);
+  const msgs = await s.listMessages("t1", 5, undefined, { created_at: "2026-12-10T00:00:00.000Z", id: "00000000-0000-4000-8000-000000000002" });
+  expect(msgs.map((m) => m.id)).toEqual(["m1", "m2"]);
+
+  const rpc = vi.fn().mockResolvedValueOnce(ok(7));
+  const rateStore = new SupabaseStore({ rpc } as unknown as SupabaseClient);
+  expect(await rateStore.rate({ scope: "agent", key: "a1", capacity: 10, refillPerSec: 1, cost: 1 }, 1000, "take")).toBe(7);
+  expect(rpc).toHaveBeenCalledWith("mesh_rate_limit", {
+    p_scope: "agent", p_key: "a1", p_capacity: 10, p_refill_per_sec: 1, p_cost: 1, p_now: 1000, p_mode: "take",
+  });
+});
