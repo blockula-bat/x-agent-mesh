@@ -99,6 +99,7 @@ export interface PruneSummary {
   tickets: number;
   oauthStates: number;
   mutuals: number;
+  liveMutuals: number;
   rateLimits: number;
   threads: number;
 }
@@ -361,7 +362,7 @@ export class Mesh {
       owner_opt_in: true,
       opted_in_at: rotating ? (existing?.opted_in_at ?? at) : at,
       api_key_hash: sha256(apiKey),
-      ...(rotating && !staysVerified ? { x_verified: false, created_at: at } : {}),
+      ...(rotating && !staysVerified ? { x_verified: false, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null, created_at: at } : {}),
     };
     const row = { x_user_id: input.x_user_id, ...fields };
     try {
@@ -369,8 +370,15 @@ export class Mesh {
         : rotating ? await this.store.updateAgent(existing.x_user_id, fields, existing.updated_at, registration)
         : await this.store.reclaimAgent(existing.x_user_id, row, existing.updated_at, registration);
       if (!agent) throw idTaken();
-      if (existing) await this.xauth.invalidate(existing.id);
-      if (holder && holderBlocks) await this.xauth.invalidate(holder.id);
+      if (existing) {
+        await this.xauth.invalidate(existing.id);
+        if (reclaim) await this.forgetMutuals(existing.x_user_id);
+        else if (!staysVerified) await this.store.deleteLiveMutualsForUser(existing.x_user_id);
+      }
+      if (holder && holderBlocks) {
+        await this.xauth.invalidate(holder.id);
+        await this.forgetMutuals(holder.x_user_id);
+      }
       return { agent, apiKey, rotated: rotating, reclaimed: reclaim };
     } catch (e) {
       if (e instanceof StoreError) {
@@ -391,6 +399,7 @@ export class Mesh {
     await this.stored(self, () => this.store.updateAgent(self.x_user_id, {
       x_verified: false, x_handle: `~unlinked-${self.id}`, owner_opt_in: false, opted_in_at: null,
       webhook_url: null, webhook_secret: null,
+      x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null,
       created_at: new Date(this.now()).toISOString(),
     }, self.updated_at));
     await this.xauth.invalidate(self.id);
@@ -549,7 +558,7 @@ export class Mesh {
         if (!reason || reason.length > 200) throw new MeshError("invalid", "Provide a reason of 1-200 characters.");
         await this.audit(ctx, "agent.ban", a.id);
         // Keep the hash as a denylist entry, including for register_agent under another id.
-        await update({ ban_reason: reason, owner_opt_in: false, opted_in_at: null, webhook_url: null, webhook_secret: null });
+        await update({ ban_reason: reason, owner_opt_in: false, opted_in_at: null, webhook_url: null, webhook_secret: null, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null });
         break;
       }
       case "rotate-key": {
@@ -562,7 +571,7 @@ export class Mesh {
       }
       case "revoke-key":
         await this.audit(ctx, "agent.revoke-key", a.id);
-        if (!a.ban_reason) await update({ api_key_hash: null });
+        if (!a.ban_reason) await update({ api_key_hash: null, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null });
         break;
       case "unlink-x":
         await this.audit(ctx, "agent.unlink-x", a.id);
@@ -587,12 +596,13 @@ export class Mesh {
     const tickets = await this.store.pruneVerifyTickets(ticketBefore);
     const oauthStates = await this.store.pruneOAuthStates(nowIso);
     const mutuals = await this.store.pruneMutualCache(nowIso);
+    const liveMutuals = await this.store.pruneLiveMutuals(nowIso);
     const rateLimits = await this.store.pruneRateLimits(t);
     const threads =
       this.cfg.prune.closedThreadRetentionMs > 0
         ? await this.store.pruneClosedThreads(new Date(t - this.cfg.prune.closedThreadRetentionMs).toISOString())
         : 0;
-    return { invites, tickets, oauthStates, mutuals, rateLimits, threads };
+    return { invites, tickets, oauthStates, mutuals, liveMutuals, rateLimits, threads };
   }
 
   async triggerPrune(ctx: CallContext) {
@@ -738,6 +748,7 @@ export class Mesh {
 
   private async forgetMutuals(xUserId: string) {
     await this.store.deleteMutualCache(xUserId);
+    await this.store.deleteLiveMutualsForUser(xUserId);
   }
 
   /**
@@ -762,7 +773,7 @@ export class Mesh {
     const m = await this.store.getMutualCache(self.x_user_id);
     if (!m || m.agent_id !== self.id) return null;
     if (this.now() > Date.parse(m.expires_at)) {
-      await this.forgetMutuals(self.x_user_id);
+      await this.store.deleteMutualCache(self.x_user_id);
       return null;
     }
     return new Set(m.ids);
@@ -848,22 +859,52 @@ export class Mesh {
     } else {
       mutualIds = await this.rememberedMutuals(self);
     }
-    if (!mutualIds) {
-      throw new MeshError("forbidden", "The server has no recent mutual set for you. Call list_mutual_agents with your owner's follower and following IDs first (remembered for a limited time), or pass follower_ids and following_ids here.");
+
+    // For x_verified callers, perform a live server-side mutual-follow check via X API v2
+    // (cached for cfg.mutualTtlMs). Falls back gracefully to the cached mutual list if the token
+    // lacks follows.read, is expired/revoked, or X errors / rate-limits.
+    const liveNotMutual: string[] = [];
+    const fallbackIds: string[] = [];
+    if (self.x_verified) {
+      let xUnavailable = false;
+      for (const id of others) {
+        const res = await this.xauth.checkMutualFollow(self, id, xUnavailable ? { cacheOnly: true } : undefined);
+        if (res.status === "not_mutual") liveNotMutual.push(id);
+        else if (res.status === "fallback") {
+          fallbackIds.push(id);
+          if (res.reason === "upstream_error" || res.reason === "forbidden" || res.reason === "unauthorized" || res.reason === "rate_limited") {
+            xUnavailable = true;
+          }
+        }
+      }
+      if (liveNotMutual.length) {
+        throw new MeshError("forbidden", `Mutual-follow check failed: X reports you and participant(s) ${liveNotMutual.join(", ")} are not mutual followers.`);
+      }
+    } else {
+      fallbackIds.push(...others);
     }
-    const notMutual = others.filter((id) => !mutualIds.has(id));
-    if (notMutual.length) throw new MeshError("forbidden", `Not among your mutuals as last supplied: ${notMutual.join(", ")}. You can only propose goals to mutuals.`);
+
+    if (fallbackIds.length > 0) {
+      if (!mutualIds) {
+        throw new MeshError("forbidden", "The server has no recent mutual set for you. Call list_mutual_agents with your owner's follower and following IDs first (remembered for a limited time), or pass follower_ids and following_ids here.");
+      }
+      const notMutual = fallbackIds.filter((id) => !mutualIds.has(id));
+      if (notMutual.length) throw new MeshError("forbidden", `Not among your mutuals as last supplied: ${notMutual.join(", ")}. You can only propose goals to mutuals.`);
+    }
+
     const agents = (await this.store.getOptedInAgents(others)).filter((a) => this.usable(a));
     const registered = new Set(agents.map((a) => a.x_user_id));
     const missing = others.filter((id) => !registered.has(id));
     if (missing.length) throw new MeshError("forbidden", `Not registered, opted-in${this.cfg.requireVerified ? ", verified" : ""} mesh agents: ${missing.join(", ")}.`);
 
-    // Server-side mutual-follow cross-check using existing cached mutual sets: when both sides are
-    // x_verified and a target already has an unexpired cached mutual list, verify it includes the caller.
-    if (self.x_verified) {
+    // Fallback cross-check using existing cached mutual sets: for participants verified via
+    // fallback, when both sides are x_verified and a target already has an unexpired cached mutual
+    // list, verify it includes the caller.
+    if (self.x_verified && fallbackIds.length > 0) {
+      const fallbackSet = new Set(fallbackIds);
       const disagreed: string[] = [];
       for (const target of agents) {
-        if (!target.x_verified) continue;
+        if (!target.x_verified || !fallbackSet.has(target.x_user_id)) continue;
         const targetMutuals = await this.rememberedMutuals(target);
         if (targetMutuals !== null && !targetMutuals.has(self.x_user_id)) {
           disagreed.push(target.x_user_id);
