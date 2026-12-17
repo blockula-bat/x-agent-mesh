@@ -38,13 +38,18 @@ describe.each(["memory", "sqlite"])("message retries (%s)", (kind) => {
   });
 
   it("refunds the losing writer's budget when a different mesh wins just before insert", async () => {
+    // Both meshes share the persisted write-rate bucket in the store: 1050 bytes allows two
+    // overlapping writes (518 + 517 = 1035), so the third ("next", 516) succeeds only if the
+    // losing writer refunded its reservation.
     const mesh = make();
     const { alice, threadId } = await activeThread(mesh);
-    const other = new Mesh(mesh.store, testConfig({ writeRate: { capacity: 520, refillPerSec: 0.0001 } }));
+    const tight = { capacity: 1050, refillPerSec: 0.0001 };
+    const winner = new Mesh(mesh.store, testConfig({ writeRate: tight }));
+    const other = new Mesh(mesh.store, testConfig({ writeRate: tight }));
     const a = await mesh.auth(alice.ctx);
     const original = mesh.store.insertMessage.bind(mesh.store);
     vi.spyOn(mesh.store, "insertMessage").mockImplementationOnce(async (m, opts) => {
-      await mesh.post(a, threadId, { text: "first", messageId: "race", needsHuman: true });
+      await winner.post(a, threadId, { text: "first", messageId: "race", needsHuman: true });
       return original(m, opts);
     });
     const replay = await other.post(a, threadId, { text: "second", messageId: "race", setStatus: "completed" });

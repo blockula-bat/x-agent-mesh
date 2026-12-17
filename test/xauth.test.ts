@@ -131,7 +131,7 @@ describe("tickets", () => {
     expect(a.body.x_verified).toBe(false);
     expect(a.body.verify_note).toContain("@alice");
     const ticket = new URL(a.verifyUrl).searchParams.get("ticket")!;
-    const kept = JSON.stringify([...(mesh.xauth as any).tickets.entries()]);
+    const kept = JSON.stringify([...(mesh.store as any).verifyTickets.entries()]);
     expect(kept).not.toContain(ticket);
     expect(kept).toContain(createHash("sha256").update(ticket).digest("hex"));
   });
@@ -213,14 +213,14 @@ describe("GET /auth/x/login", () => {
     expect(l.location).not.toContain(new URL(a.verifyUrl).searchParams.get("ticket")!);
 
     // The server keeps the verifier (43-128 unreserved characters); the challenge is its SHA-256.
-    const [pending] = [...(s.mesh.xauth as any).pending.values()];
+    const [pending] = [...(s.mesh.store as any).oauthStates.values()];
     expect(pending.verifier).toMatch(/^[A-Za-z0-9._~-]{43,128}$/);
     expect(createHash("sha256").update(pending.verifier).digest("base64url")).toBe(q.get("code_challenge"));
     expect(l.location).not.toContain(pending.verifier);
 
     // The cookie binds this browser to the state; only its hash is kept.
     expect(l.setCookie).toMatch(/^__Host-xam_oauth=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
-    expect(pending.cookieHash).toBe(createHash("sha256").update(l.cookie.split("=")[1]!).digest("hex"));
+    expect(pending.cookie_hash).toBe(createHash("sha256").update(l.cookie.split("=")[1]!).digest("hex"));
     expect(l.res.headers.get("cache-control")).toBe("no-store");
   });
 
@@ -262,7 +262,7 @@ describe("GET /auth/x/callback", () => {
     const s = await setup();
     const a = await registered(s.mesh);
     const l = await login(s.local(a.verifyUrl));
-    const verifier = [...(s.mesh.xauth as any).pending.values()][0].verifier as string;
+    const verifier = [...(s.mesh.store as any).oauthStates.values()][0].verifier as string;
     const c = await callback(s.base, { code: "the-code", state: l.authorize!.searchParams.get("state")! }, l.cookie);
     expect(c.status).toBe(200);
     expect(c.html).toContain("X account verified");
@@ -295,7 +295,7 @@ describe("GET /auth/x/callback", () => {
     // The token is in neither the page nor the store.
     expect(c.html).not.toContain(ACCESS_TOKEN);
     expect(JSON.stringify(row)).not.toContain(ACCESS_TOKEN);
-    expect((s.mesh.xauth as any).pending.size).toBe(0);
+    expect((s.mesh.store as any).oauthStates.size).toBe(0);
     const again = await call(s.mesh, a.ctx, "start_x_verification");
     expect(again.body.x_verified).toBe(true);
   });
@@ -449,7 +449,7 @@ describe("GET /auth/x/callback", () => {
     const hostile = `<img src=x onerror="alert('1')">&`;
     await s.mesh.store.insertAgent({ x_user_id: "7", x_handle: hostile, agent_card_url: null, display_name: null, owner_opt_in: true, opted_in_at: null, api_key_hash: "h" });
     const agent = (await s.mesh.store.getAgentByXUserId("7"))!;
-    const url = s.mesh.xauth.issueVerifyUrl(agent);
+    const url = await s.mesh.xauth.issueVerifyUrl(agent);
     x.me = { data: { id: "8", username: "bob" } };
     const c = await verify(s, url);
     expect(c.status).toBe(403);
@@ -508,7 +508,7 @@ describe("MESH_REQUIRE_VERIFIED with X OAuth", () => {
     const refused = await call(s.mesh, { ip: "a" }, "register_agent", { x_user_id: "1", x_handle: "alice", owner_opt_in: true });
     expect(refused.body.error).toBe("forbidden");
     expect(refused.body.verify_url).toBeUndefined();
-    expect((s.mesh.xauth as any).tickets.size).toBe(0);
+    expect((s.mesh.store as any).verifyTickets.size).toBe(0);
     // Signing in with X alone (whoami) creates nothing.
     const l = await login(`${s.base}/auth/x/login`);
     expect((await callback(s.base, { code: "c", state: l.authorize!.searchParams.get("state")! }, l.cookie)).status).toBe(200);

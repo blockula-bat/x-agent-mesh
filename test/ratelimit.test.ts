@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadConfig, LIMITS } from "../src/config.js";
-import { DEFAULT_MAX_KEYS, RateLimiter } from "../src/ratelimit.js";
+import { DEFAULT_MAX_KEYS, RateLimiter, stepBucket } from "../src/ratelimit.js";
 import { activeThread, call, newMesh, register, trio } from "./helpers.js";
 
 describe("RateLimiter", () => {
@@ -82,6 +82,20 @@ describe("RateLimiter", () => {
     expect(rl.take(long)).toBe(0);
     expect(rl.take(`${"x".repeat(128)}different-tail`)).toBeGreaterThan(0); // same bucket after the cut
     expect(JSON.stringify([...(rl as any).buckets.keys()]).length).toBeLessThan(200);
+  });
+
+  it("stepBucket handles zero refillPerSec without Infinity and keeps updated_at monotonic on clock rollback", () => {
+    const req = { scope: "s", key: "k", capacity: 1, refillPerSec: 0, cost: 1 };
+    const first = stepBucket(req, 10_000, "take");
+    expect(first.wait).toBe(0);
+    expect(first.next?.tokens).toBe(0);
+    const second = stepBucket(req, 5_000, "take", first.next);
+    expect(Number.isFinite(second.wait)).toBe(true);
+    expect(second.wait).toBe(86_400);
+    // Backwards clock must not move updated_at backwards
+    expect(second.next?.updated_at).toBe(10_000);
+    const peeked = stepBucket(req, 5_000, "peek", first.next);
+    expect(peeked.wait).toBe(86_400);
   });
 });
 
@@ -204,11 +218,11 @@ describe("mutual-set cache", () => {
       const list = ids(5_000_000, perAgent);
       const r = await call(mesh, a.ctx, "list_mutual_agents", { follower_ids: list, following_ids: list });
       expect(r.body.mutual_count).toBe(perAgent);
-      expect((mesh as any).mutualIds).toBeLessThanOrEqual(LIMITS.mutualIdsTotal);
+      expect((mesh.store as any).mutualCacheIds).toBeLessThanOrEqual(LIMITS.mutualIdsTotal);
     }
-    const cache = (mesh as any).mutuals as Map<string, { ids: Set<string> }>;
+    const cache = (mesh.store as any).mutualCache as Map<string, { ids: string[] }>;
     expect(cache.size).toBe(LIMITS.mutualIdsTotal / perAgent);
-    expect([...cache.values()].reduce((n, v) => n + v.ids.size, 0)).toBe((mesh as any).mutualIds);
+    expect([...cache.values()].reduce((n, v) => n + v.ids.length, 0)).toBe((mesh.store as any).mutualCacheIds);
     // The first three were dropped, the rest kept.
     expect(cache.has(agents[0]!.id)).toBe(false);
     expect(cache.has(agents[2]!.id)).toBe(false);
@@ -226,13 +240,13 @@ describe("mutual-set cache", () => {
     const a = await register(mesh, "1", "alice");
     const b = await register(mesh, "2", "bob");
     await call(mesh, a.ctx, "list_mutual_agents", { follower_ids: ids(10, 500), following_ids: ids(10, 500) });
-    expect((mesh as any).mutualIds).toBe(500);
+    expect((mesh.store as any).mutualCacheIds).toBe(500);
     await call(mesh, a.ctx, "list_mutual_agents", { follower_ids: ids(10, 20), following_ids: ids(10, 20) });
-    expect((mesh as any).mutualIds).toBe(20);
+    expect((mesh.store as any).mutualCacheIds).toBe(20);
     await call(mesh, b.ctx, "list_mutual_agents", { follower_ids: ["1"], following_ids: ["1"] });
-    expect((mesh as any).mutualIds).toBe(21);
+    expect((mesh.store as any).mutualCacheIds).toBe(21);
     t += 5000;
     expect((await call(mesh, a.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2"] })).body.error).toBe("forbidden");
-    expect((mesh as any).mutualIds).toBe(1);
+    expect((mesh.store as any).mutualCacheIds).toBe(1);
   });
 });

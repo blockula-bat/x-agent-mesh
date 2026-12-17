@@ -51,7 +51,7 @@ describe.each(["memory", "sqlite"])("operator actions (%s)", (kind) => {
     const t = await mesh.propose(stale, "plan", ["2"], { followerIds: ["2"], followingIds: ["2"] });
     await mesh.accept(await mesh.auth({ ip: "b", apiKey: b.api_key }), t.id, true);
     const ticket = new URL(a.verify_url).searchParams;
-    const pending = mesh.xauth.login(ticket, "a");
+    const pending = await mesh.xauth.login(ticket, "a");
     expect(pending.status).toBe(302);
     const state = new URL(pending.headers.Location!).searchParams.get("state")!;
     expect((await admin("agents/1/revoke-key", {})).status).toBe(200);

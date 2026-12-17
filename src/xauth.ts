@@ -17,11 +17,11 @@
 // logged; no refresh token is requested. This file is the only place the server talks to X, and it
 // only reads the signed-in user's own id and username.
 //
-// Tickets and pending sign-ins are in process memory (single instance): a restart drops them, and
-// the owner simply asks for a new verify_url.
+// Tickets and pending sign-ins are persisted in the store, so restarts (including Fly
+// auto_stop_machines) do not drop in-flight verification links or OAuth sign-ins.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { xOAuthConfigured, type MeshConfig } from "./config.js";
-import { RateLimiter } from "./ratelimit.js";
+import { StoredLimiter } from "./ratelimit.js";
 import { StoreError, type Agent, type Store } from "./store.js";
 
 /** Shown wherever an unverified agent is returned. */
@@ -53,23 +53,6 @@ export interface AuthResponse {
   body: string;
 }
 
-interface Ticket {
-  agentId: string;
-  name: string | null;
-  handle: string;
-  version: string;
-  xUserId: string;
-  expires: number;
-}
-
-interface Pending {
-  verifier: string;
-  cookieHash: string;
-  expires: number;
-  /** Absent in whoami mode. */
-  bound?: { ticketHash: string; agentId: string; xUserId: string };
-}
-
 /** A failure the owner is shown. `message` is our own text: never a provider response body. */
 class AuthFailure extends Error {
   constructor(
@@ -81,23 +64,17 @@ class AuthFailure extends Error {
 }
 
 export class XAuth {
-  /** Ticket hash → ticket. */
-  private tickets = new Map<string, Ticket>();
-  /** Agent id → the hash of its current ticket (one live ticket per agent). */
-  private ticketOf = new Map<string, string>();
-  /** State hash → pending sign-in. */
-  private pending = new Map<string, Pending>();
-  /** /auth/x/login needs no key, so it is limited per IP. */
-  private loginLimiter: RateLimiter;
-  private previewLimiter: RateLimiter;
+  /** /auth/x/login needs no key, so it is limited per IP (persisted in the store). */
+  private loginLimiter: StoredLimiter;
+  private previewLimiter: StoredLimiter;
 
   constructor(
     private store: Store,
     private cfg: MeshConfig,
     private now: () => number = Date.now,
   ) {
-    this.previewLimiter = new RateLimiter({ capacity: 20, refillPerSec: 0.2 }, now);
-    this.loginLimiter = new RateLimiter({ capacity: 20, refillPerSec: 0.2 }, now);
+    this.previewLimiter = new StoredLimiter(store, "xauth_preview", { capacity: 20, refillPerSec: 0.2 }, now);
+    this.loginLimiter = new StoredLimiter(store, "xauth_login", { capacity: 20, refillPerSec: 0.2 }, now);
   }
 
   get configured(): boolean {
@@ -107,55 +84,52 @@ export class XAuth {
   // ---- tickets ----
 
   /** A fresh verify_url for `agent`, replacing any earlier one. Call only for the authenticated holder of the agent's key. */
-  issueVerifyUrl(agent: Agent): string {
+  async issueVerifyUrl(agent: Agent): Promise<string> {
     const t = this.now();
-    const previous = this.ticketOf.get(agent.id);
-    if (previous) this.tickets.delete(previous);
-    if (this.tickets.size >= MAX_TICKETS) {
-      // A ticket stays until its last possible sign-in has expired (see `ticket`).
-      for (const [h, k] of this.tickets) if (t > k.expires + STATE_TTL_MS) this.dropTicket(h);
-      if (this.tickets.size >= MAX_TICKETS) this.dropTicket(this.tickets.keys().next().value as string);
-    }
     const ticket = token();
     const hash = sha256(ticket);
-    this.tickets.set(hash, { agentId: agent.id, name: agent.display_name, handle: agent.x_handle, version: agent.updated_at, xUserId: agent.x_user_id, expires: t + TICKET_TTL_MS });
-    this.ticketOf.set(agent.id, hash);
+    await this.store.putVerifyTicket(
+      {
+        ticket_hash: hash,
+        agent_id: agent.id,
+        x_user_id: agent.x_user_id,
+        x_handle: agent.x_handle,
+        display_name: agent.display_name,
+        agent_version: agent.updated_at,
+        expires_at: new Date(t + TICKET_TTL_MS).toISOString(),
+        created_at: new Date(t).toISOString(),
+      },
+      { maxTickets: MAX_TICKETS, expireBefore: new Date(t - STATE_TTL_MS).toISOString() },
+    );
     return `${this.cfg.publicUrl}/auth/x/login?ticket=${ticket}`;
-  }
-
-  private dropTicket(hash: string) {
-    const k = this.tickets.get(hash);
-    this.tickets.delete(hash);
-    if (k && this.ticketOf.get(k.agentId) === hash) this.ticketOf.delete(k.agentId);
   }
 
   // ---- routes ----
 
-  invalidate(agentId: string) {
-    const hash = this.ticketOf.get(agentId);
-    if (hash) this.dropTicket(hash);
+  async invalidate(agentId: string): Promise<void> {
+    await this.store.deleteVerifyTicketsForAgent(agentId);
   }
 
   /** GET shows the warning even if the link includes forged confirmation parameters. The
    * form posts back to the same URL, so the ticket never needs to appear in the HTML. */
-  preview(query: URLSearchParams, ip: string): AuthResponse {
+  async preview(query: URLSearchParams, ip: string): Promise<AuthResponse> {
     const off = this.unavailable();
     if (off) return off;
-    const wait = this.previewLimiter.take(ip);
+    const wait = await this.previewLimiter.take(ip);
     if (wait) return page(429, "Too many sign-in attempts", [`Wait ${wait} seconds and try again.`], { "Retry-After": String(wait) });
     const hash = sha256(query.get("ticket") ?? "");
-    const ticket = this.tickets.get(hash);
-    if (!ticket || this.now() > ticket.expires) return invalidLink();
+    const ticket = await this.store.getVerifyTicket(hash);
+    if (!ticket || this.now() > Date.parse(ticket.expires_at)) return invalidLink();
     const nonce = token();
     return page(200, "Warning — only continue if this link came from your own agent", [
       "Signing in verifies this agent as yours. If someone else sent you this link or you do not recognize the agent ID, close this page.",
-      `Agent ID: ${ticket.agentId}`,
-      `Agent name (self-reported): ${ticket.name ?? "(unnamed)"}`,
-      `X account: @${ticket.handle} (X user id ${ticket.xUserId})`,
+      `Agent ID: ${ticket.agent_id}`,
+      `Agent name (self-reported): ${ticket.display_name ?? "(unnamed)"}`,
+      `X account: @${ticket.x_handle} (X user id ${ticket.x_user_id})`,
     ], { "Set-Cookie": this.cookie(nonce, TICKET_TTL_MS / 1000, "confirm") }, sha256(nonce + hash));
   }
 
-  confirm(query: URLSearchParams, ip: string, cookie: string | undefined, proof: string | null): AuthResponse {
+  async confirm(query: URLSearchParams, ip: string, cookie: string | undefined, proof: string | null): Promise<AuthResponse> {
     const nonce = readCookie(cookie, this.cookieName("confirm"));
     if (!nonce || !proof || !/^[a-f0-9]{64}$/.test(proof) || !sameHex(proof, sha256(nonce + sha256(query.get("ticket") ?? "")))) {
       return page(403, "Confirmation required", ["Open the link from your own agent and confirm in this browser."]);
@@ -164,40 +138,41 @@ export class XAuth {
   }
 
   /** Ticketless sign-in or a confirmed verification. */
-  login(query: URLSearchParams, ip: string): AuthResponse {
+  async login(query: URLSearchParams, ip: string): Promise<AuthResponse> {
     const off = this.unavailable();
     if (off) return off;
-    const wait = this.loginLimiter.take(ip);
+    const wait = await this.loginLimiter.take(ip);
     if (wait > 0) return page(429, "Too many sign-in attempts", [`Wait ${wait} seconds and try again.`], { "Retry-After": String(wait) });
 
     const t = this.now();
-    let bound: Pending["bound"];
+    let ticketHash: string | null = null;
+    let agentId: string | null = null;
+    let xUserId: string | null = null;
     if (query.has("ticket")) {
-      const ticketHash = sha256(query.get("ticket") ?? "");
-      const k = this.tickets.get(ticketHash);
-      if (!k || t > k.expires) return invalidLink();
-      bound = { ticketHash, agentId: k.agentId, xUserId: k.xUserId };
+      const h = sha256(query.get("ticket") ?? "");
+      const k = await this.store.getVerifyTicket(h);
+      if (!k || t > Date.parse(k.expires_at)) return invalidLink();
+      ticketHash = h;
+      agentId = k.agent_id;
+      xUserId = k.x_user_id;
     }
 
-    if (this.pending.size >= MAX_PENDING) {
-      for (const [h, p] of this.pending) if (t > p.expires) this.pending.delete(h);
-      if (this.pending.size >= MAX_PENDING) {
-        // Anyone can start a ticketless ("who am I") sign-in, so those give way first: a flood of
-        // them must not push out an owner who is half-way through verifying an agent.
-        let victim = this.pending.keys().next().value as string;
-        for (const [h, p] of this.pending) {
-          if (!p.bound) {
-            victim = h;
-            break;
-          }
-        }
-        this.pending.delete(victim);
-      }
-    }
     const state = token();
     const verifier = token();
     const nonce = token();
-    this.pending.set(sha256(state), { verifier, cookieHash: sha256(nonce), expires: t + STATE_TTL_MS, bound });
+    await this.store.putOAuthState(
+      {
+        state_hash: sha256(state),
+        verifier,
+        cookie_hash: sha256(nonce),
+        ticket_hash: ticketHash,
+        agent_id: agentId,
+        x_user_id: xUserId,
+        expires_at: new Date(t + STATE_TTL_MS).toISOString(),
+        created_at: new Date(t).toISOString(),
+      },
+      { maxPending: MAX_PENDING, nowIso: new Date(t).toISOString() },
+    );
 
     const { clientId, redirectUri, scopes } = this.cfg.xOAuth;
     const params = new URLSearchParams({
@@ -241,17 +216,19 @@ export class XAuth {
     const restart = "Start again from your verify_url (or /auth/x/login).";
     const state = query.get("state");
     const stateHash = state ? sha256(state) : "";
-    const p = state ? this.pending.get(stateHash) : undefined;
-    if (!p || t > p.expires) {
-      if (p) this.pending.delete(stateHash);
+    const p = state ? await this.store.getOAuthState(stateHash) : null;
+    if (!p || t > Date.parse(p.expires_at)) {
+      if (p) await this.store.deleteOAuthState(stateHash);
       throw new AuthFailure(400, `This sign-in is unknown or has expired (it must be completed within 10 minutes). ${restart}`);
     }
     const nonce = readCookie(cookieHeader, this.cookieName("oauth"));
-    if (!nonce || !sameHex(sha256(nonce), p.cookieHash)) {
+    if (!nonce || !sameHex(sha256(nonce), p.cookie_hash)) {
       // Not this browser's sign-in (login CSRF), or cookies are blocked. The state stays valid for its own browser.
       throw new AuthFailure(400, `This sign-in was not started in this browser, or cookies are blocked. ${restart}`);
     }
-    this.pending.delete(stateHash); // one use
+    if (!(await this.store.deleteOAuthState(stateHash))) {
+      throw new AuthFailure(400, `This sign-in is unknown or has expired (it must be completed within 10 minutes). ${restart}`);
+    }
 
     if (query.has("error")) {
       const code = (query.get("error") ?? "").replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 60);
@@ -259,23 +236,24 @@ export class XAuth {
     }
     const code = query.get("code");
     if (!code) throw new AuthFailure(400, `X returned no authorization code. ${restart}`);
-    if (p.bound && !this.tickets.has(p.bound.ticketHash)) {
+    if (p.ticket_hash && !(await this.store.getVerifyTicket(p.ticket_hash))) {
       throw new AuthFailure(400, "This verification link was already used or replaced by a newer one. Ask your agent to call start_x_verification for a fresh verify_url.");
     }
 
     const me = await this.whoIsSignedIn(code, p.verifier);
     const who = `@${me.username} (X user id ${me.id})`;
 
-    if (!p.bound) {
+    if (!p.ticket_hash || !p.agent_id || !p.x_user_id) {
       return this.done(200, "Signed in with X", [
         `You are signed in as ${who}.`,
         "No agent was changed and no key was issued. To verify an agent, open the verify_url that register_agent or start_x_verification returned to it.",
       ]);
     }
 
-    const agent = await this.store.getAgentByXUserId(p.bound.xUserId);
-    if (!agent || agent.id !== p.bound.agentId) throw new AuthFailure(404, "The agent this link was issued for no longer exists.");
-    if (this.tickets.get(p.bound.ticketHash)?.version !== agent.updated_at || !agent.owner_opt_in) {
+    const agent = await this.store.getAgentByXUserId(p.x_user_id);
+    if (!agent || agent.id !== p.agent_id) throw new AuthFailure(404, "The agent this link was issued for no longer exists.");
+    const liveTicket = await this.store.getVerifyTicket(p.ticket_hash);
+    if (!liveTicket || liveTicket.agent_version !== agent.updated_at || !agent.owner_opt_in) {
       throw new AuthFailure(400, "The agent or verification link has changed. Ask your agent for a fresh link.");
     }
     if (me.id !== agent.x_user_id) {
@@ -293,7 +271,7 @@ export class XAuth {
     if (renamed) {
       const holder = await this.store.getAgentByHandle(me.username);
       if (holder && holder.x_user_id !== agent.x_user_id) return handleHeld();
-      if (!this.tickets.has(p.bound.ticketHash)) return invalidLink();
+      if (!(await this.store.getVerifyTicket(p.ticket_hash))) return invalidLink();
     }
     try {
       await this.store.updateAgent(agent.x_user_id, { x_verified: true, ...(renamed ? { x_handle: me.username } : {}) }, agent.updated_at);
@@ -303,7 +281,7 @@ export class XAuth {
       if (e instanceof StoreError && e.code === "handle_taken") return handleHeld();
       throw e;
     }
-    this.dropTicket(p.bound.ticketHash);
+    await this.store.deleteVerifyTicket(p.ticket_hash);
     return this.done(200, "X account verified", [
       `You signed in as ${who}. Your agent on this mesh is now verified for that account.`,
       ...(renamed ? [`Its handle was updated from @${agent.x_handle} to @${me.username}.`] : []),

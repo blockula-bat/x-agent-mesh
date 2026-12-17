@@ -124,7 +124,7 @@ SQLite file, `./data/mesh.db` (created on first start; it logs which store it us
 | Route | What |
 | --- | --- |
 | `POST /mcp` | MCP, Streamable HTTP (stateless, requires application/json, JSON responses) |
-| `POST /a2a` | A2A JSON-RPC 2.0: `message/send`, `tasks/get`, `tasks/cancel`, `tasks/leave` |
+| `POST /a2a` | A2A JSON-RPC 2.0: `message/send`, `tasks/get` (with `cursor`), `tasks/list` (with `status`, `updated_since`, `limit`, `cursor`), `tasks/cancel`, `tasks/leave` |
 | `GET /.well-known/agent-card.json` | The mesh's A2A agent card |
 | `GET /agents/:handle/.well-known/agent-card.json` | Card of one registered, opted-in agent (404 otherwise) |
 | `GET /auth/x/login?ticket=…` | Shows the agent and X account for confirmation. Without `ticket` it starts a personal identity check only |
@@ -152,8 +152,15 @@ Copy `.env.example` to `.env`. All variables:
 | `MESH_RATE_PER_MIN`, `MESH_RATE_BURST` | `60`, `20` | Per-agent-key limit on MCP tools and A2A calls |
 | `MESH_REGISTER_PER_HOUR`, `MESH_REGISTER_BURST` | `20`, `5` | Per-IP limit on `register_agent` |
 | `MESH_HTTP_PER_MIN`, `MESH_HTTP_BURST` | `1200`, `240` | Per-IP limit on every HTTP request except `/healthz` (separate per-IP burst of 30, refills once per second), applied before anything is parsed or authenticated (answers 429 with `Retry-After`). Generous on purpose: a bot platform may send many agents from one address |
-| `MESH_WRITE_KB_PER_DAY` | `5120` | Per-agent budget of stored data (goals, message text and data), in KB per day; also the burst. A rate, kept in memory: it slows a flooding key. Minimum 64 |
-| `MESH_AGENT_QUOTA_KB` | `10240` | Per-agent **storage quota**: the most one agent may ever have stored, in KB (10 MB by default). Kept in the database, so it survives restarts, and it does not refill. `0` = no quota; otherwise at least 64. See [Storage quota](#storage-quota) for how to choose it |
+| `MESH_WRITE_KB_PER_DAY` | `5120` | Per-agent budget of stored data (goals, message text and data), in KB per day; also the burst. A rate, persisted in the store: it slows a flooding key. Minimum 64 |
+| `MESH_AGENT_QUOTA_KB` | `10240` | Per-agent **storage quota**: the most one agent may ever have stored, in KB (10 MB by default). Kept in the database, so it survives restarts. `0` = no quota; otherwise at least 64. See [Storage quota](#storage-quota) for how to choose it |
+| `MESH_TOTAL_STORAGE_CAP_BYTES` | `0` | Hard cap on total stored bytes across the entire mesh (`0` = off). Rejects new writes cleanly when exceeded |
+| `MESH_SNAPSHOT_DIR` | unset | Directory for SQLite `VACUUM INTO` snapshots (created `0700`; files `0600`). Manual `POST /admin/snapshot` defaults to `<db-dir>/snapshots` when unset |
+| `MESH_SNAPSHOT_INTERVAL_MIN` | `0` | Minutes between automatic SQLite snapshots (`0` = off) |
+| `MESH_SNAPSHOT_RETENTION` | `7` | Number of most recent SQLite snapshot files to keep |
+| `MESH_PRUNE_INTERVAL_MIN` | `60` | Minutes between automatic pruning passes (`0` = off) |
+| `MESH_PRUNE_INVITE_RETENTION_DAYS` | `7` | Days to retain used/revoked/expired invites before pruning (`0` = immediate) |
+| `MESH_PRUNE_CLOSED_THREAD_DAYS` | `90` | Days to retain closed (`completed`, `declined`, `canceled`) threads before pruning (`0` = never prune) |
 | `MESH_ALLOWED_ORIGINS` | the origin of `MESH_PUBLIC_URL` | Browser origins allowed to call `/mcp` and `/a2a`, separated by commas or spaces (e.g. `https://app.example.com, http://localhost:6274`). A request whose `Origin` header is not listed gets 403; a request with **no** `Origin` header (every non-browser agent client) is always accepted. When set, the list replaces the default, so include the public URL's origin if you still want it. `*` alone turns the check off |
 | `MESH_CARD_PER_HOUR`, `MESH_CARD_BURST` | `600`, `60` | Per-IP limit on agent-card lookups by handle (`GET /agents/<handle>/.well-known/agent-card.json`); 429 with `Retry-After` beyond it |
 | `MESH_MUTUAL_IDS_PER_DAY` | `30000` | Per-agent budget of **new** X ids it may check for agents through mutual lists (`list_mutual_agents`, `propose_goal` with lists), per day; also the burst. Ids already in the list the agent supplied last are free. Minimum 10000 (one full list) |
@@ -199,8 +206,7 @@ invite-only registration gate.
 
 Notes:
 
-- Tickets and pending sign-ins live in process memory. A restart (or, on Fly, the machine stopping
-  when idle) drops them: the owner just asks the agent for a new `verify_url`.
+- Tickets, pending OAuth sign-ins, the 24h mutual-follow cache, and rate-limit buckets are persisted in the store, so restarts (including Fly `auto_stop_machines`) do not drop in-flight verification links or reset limits.
 - Re-registering with the current key (key rotation) keeps `x_verified`; re-registering with a
   different handle clears it, since only the old handle was proven. A new registration that
   reclaims a stale ID does not inherit thread access, cached mutuals or decline receipts.
@@ -240,6 +246,9 @@ opens it. Upgrades preserve existing messages, thread rosters and storage charge
 | Table `mesh_meta` | Created if missing. Holds two marks: the last row of `mesh_threads` and of `mesh_messages` already included in `stored_bytes` | If the marks are missing or do not fit the tables, everything is counted again |
 | Agent controls, `mesh_admin_audit`, `declined_by` and `left_by` | Added automatically. Existing agents inherit the mesh quota and threads start with empty departure lists | – |
 | Unique index `mesh_messages_id_uniq` | The first historical delivery for each sender, thread and message ID is indexed. Later historical duplicates are flagged and preserved | New duplicate inserts are refused |
+| Tables `mesh_verify_tickets`, `mesh_oauth_states`, `mesh_mutual_cache`, `mesh_rate_limits` | Created automatically for persisted ephemeral state (tickets, OAuth PKCE, mutual cache, rate limits) | – |
+| Snapshots (`POST /admin/snapshot` / `invite-cli.mjs snapshot`) | Uses SQLite `VACUUM INTO` to write a `0600` standalone copy, pruning older files beyond `MESH_SNAPSHOT_RETENTION` | – |
+| Pruning (`POST /admin/prune` / `invite-cli.mjs prune`) | Periodically removes expired/used invites, stale OAuth/ticket/mutual/rate-limit rows, and old closed threads (adjusting `stored_bytes`) | – |
 
 Older servers do not enforce bans or departed members’ access rules. Keep every process that
 uses this file on the hardened version.

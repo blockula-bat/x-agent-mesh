@@ -1,5 +1,3 @@
-// In-memory token buckets. One process only: limits reset on restart and are not shared between
-// instances (see README "What's stubbed").
 import type { BucketConfig } from "./config.js";
 
 /**
@@ -9,6 +7,77 @@ import type { BucketConfig } from "./config.js";
 export const DEFAULT_MAX_KEYS = 10_000;
 /** Keys longer than this are cut: a key is an IP address or an id, never something a caller can grow. */
 const MAX_KEY_LENGTH = 128;
+
+export interface RateRequest extends BucketConfig {
+  scope: string;
+  key: string;
+  cost: number;
+}
+
+export type RateMode = "take" | "peek" | "refund";
+export interface RateStore {
+  rate(request: RateRequest, now: number, mode: RateMode): Promise<number>;
+}
+
+export function request(scope: string, key: string, cfg: BucketConfig, cost = 1): RateRequest {
+  return { scope, key: key.slice(0, MAX_KEY_LENGTH), ...cfg, cost: Math.min(Math.max(cost, 0), cfg.capacity) };
+}
+
+/** Stateless handle. The store owns the buckets and commits a charge before returning. */
+export class StoredLimiter {
+  constructor(private store: RateStore, private scope: string, private cfg: BucketConfig, private now: () => number) {}
+
+  take(key: string, cost = 1) {
+    return this.store.rate(request(this.scope, key, this.cfg, cost), this.now(), "take");
+  }
+  peek(key: string, cost = 1) {
+    return this.store.rate(request(this.scope, key, this.cfg, cost), this.now(), "peek");
+  }
+  refund(key: string, cost: number) {
+    return this.store.rate(request(this.scope, key, this.cfg, cost), this.now(), "refund");
+  }
+}
+
+export interface RateBucket {
+  tokens: number;
+  updated_at: number;
+  expires_at: number;
+}
+
+/** Shared by the memory and SQLite implementations. */
+export function available(cfg: BucketConfig, now: number, tokens: number, at: number) {
+  return Math.min(cfg.capacity, tokens + Math.max(0, now - at) / 1000 * cfg.refillPerSec);
+}
+
+/** Pure token-bucket step shared by MemoryStore and SqliteStore. */
+export function stepBucket(
+  req: RateRequest,
+  now: number,
+  mode: RateMode,
+  current?: { tokens: number; updated_at: number },
+): { wait: number; next?: RateBucket } {
+  const need = req.cost;
+  const at = current ? Math.max(now, current.updated_at) : now;
+  const tokens = current ? available(req, at, current.tokens, current.updated_at) : req.capacity;
+  const waitFor = (rem: number) =>
+    req.refillPerSec > 0 ? Math.max(1, Math.ceil((need - rem) / req.refillPerSec)) : 86_400;
+  const expires = (rem: number) =>
+    req.refillPerSec > 0 ? at + Math.ceil(((req.capacity - rem) / req.refillPerSec) * 1000) : at + 86_400_000;
+  if (mode === "peek") {
+    return { wait: tokens >= need ? 0 : waitFor(tokens) };
+  }
+  if (mode === "refund") {
+    if (!current) return { wait: 0 };
+    const nextTokens = Math.min(req.capacity, tokens + Math.max(0, req.cost));
+    return { wait: 0, next: { tokens: nextTokens, updated_at: at, expires_at: expires(nextTokens) } };
+  }
+  if (tokens >= need) {
+    const nextTokens = tokens - need;
+    return { wait: 0, next: { tokens: nextTokens, updated_at: at, expires_at: expires(nextTokens) } };
+  }
+  const wait = waitFor(tokens);
+  return { wait, next: current ? { tokens, updated_at: at, expires_at: expires(tokens) } : undefined };
+}
 
 export class RateLimiter {
   private buckets = new Map<string, { tokens: number; at: number }>();
@@ -40,7 +109,7 @@ export class RateLimiter {
       this.buckets.set(key, b);
     } else {
       // A clock that steps backwards must not take tokens away.
-      b.tokens = Math.min(this.cfg.capacity, b.tokens + (Math.max(0, t - b.at) / 1000) * this.cfg.refillPerSec);
+      b.tokens = available(this.cfg, t, b.tokens, b.at);
       b.at = t;
     }
     if (b.tokens >= need) {
@@ -64,7 +133,7 @@ export class RateLimiter {
     if (key.length > MAX_KEY_LENGTH) key = key.slice(0, MAX_KEY_LENGTH);
     const need = Math.min(Math.max(cost, 0), this.cfg.capacity);
     const b = this.buckets.get(key);
-    const tokens = b ? Math.min(this.cfg.capacity, b.tokens + (Math.max(0, this.now() - b.at) / 1000) * this.cfg.refillPerSec) : this.cfg.capacity;
+    const tokens = b ? available(this.cfg, this.now(), b.tokens, b.at) : this.cfg.capacity;
     return tokens >= need ? 0 : Math.max(1, Math.ceil((need - tokens) / this.cfg.refillPerSec));
   }
 

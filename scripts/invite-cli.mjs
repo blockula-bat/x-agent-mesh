@@ -14,7 +14,7 @@ const token = process.env.MESH_ADMIN_TOKEN || "";
 
 function usage(code) {
   console.error("usage: MESH_ADMIN_TOKEN=... node scripts/invite-cli.mjs mint [--x-user-id ID] [--x-handle HANDLE] [--note TEXT] [--expires-in-days N]\n       MESH_ADMIN_TOKEN=... node scripts/invite-cli.mjs list\n       MESH_ADMIN_TOKEN=... node scripts/invite-cli.mjs revoke <invite-id>");
-  console.error("       agents [limit [offset]] | audit [limit [before]] | revoke-key ID | rotate-key ID | ban ID REASON | quota ID BYTES|default | unlink-x ID");
+  console.error("       agents [limit [offset]] | audit [limit [before]] | revoke-key ID | rotate-key ID | ban ID REASON | quota ID BYTES|default | unlink-x ID | snapshot | prune");
   process.exit(code);
 }
 
@@ -74,6 +74,9 @@ if (cmd === "mint") {
     body.quota_bytes = rest[1] === "default" ? null : Number(rest[1]);
   }
   console.log(JSON.stringify(await call("POST", `/admin/agents/${encodeURIComponent(rest[0])}/${cmd}`, body), null, 2));
+} else if (cmd === "snapshot" || cmd === "prune") {
+  if (rest.length > 0) usage(2);
+  console.log(JSON.stringify(await call("POST", `/admin/${cmd}`), null, 2));
 } else {
   usage(cmd ? 2 : 0);
 }

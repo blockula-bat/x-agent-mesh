@@ -3,8 +3,9 @@
 // service-role only; DDL in supabase/migrations). `MemoryStore` is for tests and throwaway runs.
 import { randomUUID } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { DEFAULT_MAX_KEYS, stepBucket, type RateBucket, type RateMode, type RateRequest, type RateStore } from "./ratelimit.js";
 import { SqliteStore } from "./sqlite-store.js";
-import { inviteUnavailable, sameHash, staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, threadBytes, xUserIdTaken, type WriteOptions } from "./store-shared.js";
+import { inviteUnavailable, normalizeIsoUtc, sameHash, staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, storageCapExceeded, threadBytes, UUID_RE, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 export { SqliteStore };
 export { MESSAGE_OVERHEAD_BYTES, messageBytes, StoreError, THREAD_OVERHEAD_BYTES, threadBytes, type StoreErrorCode, type WriteOptions } from "./store-shared.js";
@@ -109,7 +110,48 @@ export interface MessageOptions extends WriteOptions {
 }
 export type NewMessage = Pick<StoredMessage, "thread_id" | "from_x_user_id" | "kind" | "message" | "needs_human"> & { id?: string; result_state?: ThreadState | null };
 
-export interface Store {
+export interface VerifyTicket {
+  ticket_hash: string;
+  agent_id: string;
+  x_user_id: string;
+  x_handle: string;
+  display_name: string | null;
+  agent_version: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface OAuthState {
+  state_hash: string;
+  verifier: string;
+  cookie_hash: string;
+  ticket_hash: string | null;
+  agent_id: string | null;
+  x_user_id: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface MutualCacheEntry {
+  x_user_id: string;
+  agent_id: string;
+  ids: string[];
+  updated_at: string;
+  expires_at: string;
+}
+
+export interface ThreadListOptions {
+  limit?: number;
+  updatedSince?: string;
+  cursor?: { updated_at: string; id: string };
+}
+
+export interface MessageCursor {
+  created_at: string;
+  id: string;
+}
+
+export interface Store extends RateStore {
   readonly kind: "supabase" | "sqlite" | "memory";
   getAgentById(id: string): Promise<Agent | null>;
   listAgents(limit: number, offset: number): Promise<Agent[]>;
@@ -136,13 +178,13 @@ export interface Store {
    * Returns null when someone else changed the thread in between (re-read and retry).
    */
   updateThread(id: string, patch: ThreadPatch, ifUpdatedAt: string): Promise<Thread | null>;
-  /** Threads `xUserId` participates in, most recently updated first (at most 100). */
-  listThreadsFor(xUserId: string, status?: ThreadStatus): Promise<Thread[]>;
+  /** Threads `xUserId` participates in, most recently updated first (default limit 100). */
+  listThreadsFor(xUserId: string, status?: ThreadStatus, opts?: ThreadListOptions): Promise<Thread[]>;
   getMessageById(threadId: string, sender: string, messageId: string): Promise<StoredMessage | null>;
   /** Adds the message's size to its sender's stored_bytes, in the same step. See WriteOptions for the quota. */
   insertMessage(m: NewMessage, opts?: MessageOptions): Promise<StoredMessage>;
-  /** The latest `limit` messages of a thread, oldest first, up to and including `through`. */
-  listMessages(threadId: string, limit: number, through?: StoredMessage): Promise<StoredMessage[]>;
+  /** The latest `limit` messages of a thread, oldest first, up to and including `through` or strictly before `before`. */
+  listMessages(threadId: string, limit: number, through?: StoredMessage, before?: MessageCursor): Promise<StoredMessage[]>;
 
   // ---- single-use invites ----
   insertInvite(i: NewInvite): Promise<Invite>;
@@ -171,6 +213,27 @@ export interface Store {
    * placeholder no X handle can equal, and its key stops working. False when there is no such agent or it is verified.
    */
   retireUnverifiedAgent(xUserId: string, ifUpdatedAt?: string): Promise<boolean>;
+
+  // ---- persisted ephemeral state ----
+  putVerifyTicket(ticket: VerifyTicket, opts?: { maxTickets?: number; expireBefore?: string }): Promise<void>;
+  getVerifyTicket(ticketHash: string): Promise<VerifyTicket | null>;
+  deleteVerifyTicket(ticketHash: string): Promise<void>;
+  deleteVerifyTicketsForAgent(agentId: string): Promise<void>;
+  putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }): Promise<void>;
+  getOAuthState(stateHash: string): Promise<OAuthState | null>;
+  deleteOAuthState(stateHash: string): Promise<boolean>;
+  putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }): Promise<void>;
+  getMutualCache(xUserId: string): Promise<MutualCacheEntry | null>;
+  deleteMutualCache(xUserId: string): Promise<void>;
+
+  // ---- pruning & storage cap ----
+  getTotalStoredBytes(): Promise<number>;
+  pruneInvites(beforeIso: string): Promise<number>;
+  pruneClosedThreads(beforeIso: string): Promise<number>;
+  pruneVerifyTickets(beforeIso: string): Promise<number>;
+  pruneOAuthStates(beforeIso: string): Promise<number>;
+  pruneMutualCache(beforeIso: string): Promise<number>;
+  pruneRateLimits(nowMs: number): Promise<number>;
 }
 
 /** A single-use registration invite. Only the SHA-256 of the token is stored. */
@@ -272,11 +335,16 @@ export class MemoryStore implements Store {
     if (invite && !this.claim(invite.id, xUserId, invite.at)) throw inviteUnavailable();
     if (old) this.retire(old);
   }
-  /** Checks the limit and adds to the author's counter. No await before the write that follows, so the two are one step. */
+  /** Checks the per-agent limit and total cap, then adds to the author's counter. No await before the write that follows, so the two are one step. */
   private count(xUserId: string, bytes: number, opts?: WriteOptions): void {
     const author = this.agents.get(xUserId);
     const used = author?.stored_bytes ?? 0;
     if (opts?.limitBytes !== undefined && used + bytes > opts.limitBytes) throw quotaExceeded(used, bytes, opts.limitBytes);
+    if (opts?.totalLimitBytes !== undefined) {
+      let total = 0;
+      for (const a of this.agents.values()) total += a.stored_bytes;
+      if (total + bytes > opts.totalLimitBytes) throw storageCapExceeded(total, bytes, opts.totalLimitBytes);
+    }
     if (author) author.stored_bytes = used + bytes;
   }
   async insertThread(t: NewThread, opts?: ThreadOptions) {
@@ -306,13 +374,19 @@ export class MemoryStore implements Store {
     Object.assign(row, clone(patch), { updated_at: this.stamp() });
     return clone(row);
   }
-  async listThreadsFor(xUserId: string, status?: ThreadStatus) {
+  async listThreadsFor(xUserId: string, status?: ThreadStatus, opts?: ThreadListOptions) {
+    const limit = opts?.limit ?? 100;
+    if (limit <= 0) return [];
+    const since = opts?.updatedSince;
+    const cursor = opts?.cursor;
     return [...(this.threadsOf.get(xUserId) ?? [])]
       .map((id) => this.threads.get(id)!)
       .filter((t) => !t.declined_by.includes(xUserId) && !t.left_by.includes(xUserId))
       .filter((t) => !status || t.status === status)
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      .slice(0, 100)
+      .filter((t) => !since || t.updated_at >= since)
+      .filter((t) => !cursor || t.updated_at < cursor.updated_at || (t.updated_at === cursor.updated_at && t.id < cursor.id))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id))
+      .slice(0, limit)
       .map((t) => clone(t));
   }
   private existingMessage(threadId: string, sender: string, messageId: string) {
@@ -338,10 +412,14 @@ export class MemoryStore implements Store {
     this.messages.push(row);
     return clone(row);
   }
-  async listMessages(threadId: string, limit: number, through?: StoredMessage) {
+  async listMessages(threadId: string, limit: number, through?: StoredMessage, before?: MessageCursor) {
     if (limit <= 0) return [];
     const end = through ? this.messages.findIndex((m) => m.id === through.id) + 1 : this.messages.length;
-    return this.messages.filter((m, i) => i < end && m.thread_id === threadId).slice(-limit).map((m) => clone(m));
+    const rows = this.messages
+      .filter((m, i) => i < end && m.thread_id === threadId)
+      .filter((m) => !before || m.created_at < before.created_at || (m.created_at === before.created_at && m.id < before.id));
+    if (!through) rows.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    return rows.slice(-limit).map((m) => clone(m));
   }
 
   private invites = new Map<string, Invite>();
@@ -401,6 +479,232 @@ export class MemoryStore implements Store {
   private retire(old: Agent) {
     Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, updated_at: this.stamp() });
   }
+
+  // ---- persisted ephemeral state (in-memory backend) ----
+  private verifyTickets = new Map<string, VerifyTicket>();
+  private verifyTicketOf = new Map<string, string>();
+  private oauthStates = new Map<string, OAuthState>();
+  private mutualCache = new Map<string, MutualCacheEntry>();
+  private mutualCacheIds = 0;
+  private rateBuckets = new Map<string, Map<string, RateBucket>>();
+
+  async putVerifyTicket(ticket: VerifyTicket, opts?: { maxTickets?: number; expireBefore?: string }) {
+    const prev = this.verifyTicketOf.get(ticket.agent_id);
+    if (prev) this.verifyTickets.delete(prev);
+    const max = opts?.maxTickets ?? 10_000;
+    if (this.verifyTickets.size >= max) {
+      if (opts?.expireBefore) {
+        for (const [h, k] of this.verifyTickets) {
+          if (k.expires_at <= opts.expireBefore) {
+            this.verifyTickets.delete(h);
+            if (this.verifyTicketOf.get(k.agent_id) === h) this.verifyTicketOf.delete(k.agent_id);
+          }
+        }
+      }
+      if (this.verifyTickets.size >= max) {
+        const oldest = this.verifyTickets.keys().next().value as string | undefined;
+        if (oldest) {
+          const k = this.verifyTickets.get(oldest);
+          this.verifyTickets.delete(oldest);
+          if (k && this.verifyTicketOf.get(k.agent_id) === oldest) this.verifyTicketOf.delete(k.agent_id);
+        }
+      }
+    }
+    this.verifyTickets.set(ticket.ticket_hash, clone(ticket));
+    this.verifyTicketOf.set(ticket.agent_id, ticket.ticket_hash);
+  }
+  async getVerifyTicket(ticketHash: string) {
+    return clone(this.verifyTickets.get(ticketHash) ?? null);
+  }
+  async deleteVerifyTicket(ticketHash: string) {
+    const k = this.verifyTickets.get(ticketHash);
+    this.verifyTickets.delete(ticketHash);
+    if (k && this.verifyTicketOf.get(k.agent_id) === ticketHash) this.verifyTicketOf.delete(k.agent_id);
+  }
+  async deleteVerifyTicketsForAgent(agentId: string) {
+    const h = this.verifyTicketOf.get(agentId);
+    if (h) await this.deleteVerifyTicket(h);
+  }
+  async pruneVerifyTickets(beforeIso: string) {
+    let n = 0;
+    for (const [h, k] of this.verifyTickets) {
+      if (k.expires_at <= beforeIso) {
+        this.verifyTickets.delete(h);
+        if (this.verifyTicketOf.get(k.agent_id) === h) this.verifyTicketOf.delete(k.agent_id);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  async putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }) {
+    const max = opts?.maxPending ?? 2_000;
+    if (this.oauthStates.size >= max) {
+      if (opts?.nowIso) {
+        for (const [h, p] of this.oauthStates) if (p.expires_at <= opts.nowIso) this.oauthStates.delete(h);
+      }
+      if (this.oauthStates.size >= max) {
+        let victim = this.oauthStates.keys().next().value as string | undefined;
+        for (const [h, p] of this.oauthStates) {
+          if (!p.ticket_hash) {
+            victim = h;
+            break;
+          }
+        }
+        if (victim) this.oauthStates.delete(victim);
+      }
+    }
+    this.oauthStates.set(state.state_hash, clone(state));
+  }
+  async getOAuthState(stateHash: string) {
+    return clone(this.oauthStates.get(stateHash) ?? null);
+  }
+  async deleteOAuthState(stateHash: string) {
+    return this.oauthStates.delete(stateHash);
+  }
+  async pruneOAuthStates(beforeIso: string) {
+    let n = 0;
+    for (const [h, p] of this.oauthStates) {
+      if (p.expires_at <= beforeIso) {
+        this.oauthStates.delete(h);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  async putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }) {
+    const existing = this.mutualCache.get(entry.x_user_id);
+    if (existing) {
+      this.mutualCacheIds -= existing.ids.length;
+      this.mutualCache.delete(entry.x_user_id);
+    }
+    const maxSets = opts?.maxSets ?? 5_000;
+    const maxIdsTotal = opts?.maxIdsTotal ?? 200_000;
+    const over = () => this.mutualCache.size >= maxSets || this.mutualCacheIds + entry.ids.length > maxIdsTotal;
+    if (over()) {
+      if (opts?.nowIso) {
+        for (const [k, v] of this.mutualCache) {
+          if (v.expires_at <= opts.nowIso) {
+            this.mutualCacheIds -= v.ids.length;
+            this.mutualCache.delete(k);
+          }
+        }
+      }
+      while (this.mutualCache.size > 0 && over()) {
+        const oldest = this.mutualCache.keys().next().value as string;
+        const v = this.mutualCache.get(oldest)!;
+        this.mutualCacheIds -= v.ids.length;
+        this.mutualCache.delete(oldest);
+      }
+    }
+    this.mutualCache.set(entry.x_user_id, clone(entry));
+    this.mutualCacheIds += entry.ids.length;
+  }
+  async getMutualCache(xUserId: string) {
+    return clone(this.mutualCache.get(xUserId) ?? null);
+  }
+  async deleteMutualCache(xUserId: string) {
+    const existing = this.mutualCache.get(xUserId);
+    if (!existing) return;
+    this.mutualCacheIds -= existing.ids.length;
+    this.mutualCache.delete(xUserId);
+  }
+  async pruneMutualCache(beforeIso: string) {
+    let n = 0;
+    for (const [k, v] of this.mutualCache) {
+      if (v.expires_at <= beforeIso) {
+        this.mutualCacheIds -= v.ids.length;
+        this.mutualCache.delete(k);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {
+    let scopeMap = this.rateBuckets.get(req.scope);
+    if (!scopeMap && mode === "take") {
+      scopeMap = new Map();
+      this.rateBuckets.set(req.scope, scopeMap);
+    }
+    const current = scopeMap?.get(req.key);
+    const { wait, next } = stepBucket(req, now, mode, current);
+    if (next && scopeMap) {
+      if (!current && scopeMap.size >= DEFAULT_MAX_KEYS) {
+        for (const [k, b] of scopeMap) if (b.expires_at <= now) scopeMap.delete(k);
+        if (scopeMap.size >= DEFAULT_MAX_KEYS) {
+          const drop = Math.ceil(DEFAULT_MAX_KEYS / 10);
+          let i = 0;
+          for (const k of scopeMap.keys()) {
+            if (i++ >= drop) break;
+            scopeMap.delete(k);
+          }
+        }
+      }
+      scopeMap.set(req.key, next);
+    }
+    return wait;
+  }
+  async pruneRateLimits(nowMs: number) {
+    let n = 0;
+    for (const scopeMap of this.rateBuckets.values()) {
+      for (const [k, b] of scopeMap) {
+        if (b.expires_at <= nowMs) {
+          scopeMap.delete(k);
+          n++;
+        }
+      }
+    }
+    return n;
+  }
+
+  // ---- pruning & storage cap ----
+  async getTotalStoredBytes() {
+    let total = 0;
+    for (const a of this.agents.values()) total += a.stored_bytes;
+    return total;
+  }
+  async pruneInvites(beforeIso: string) {
+    let n = 0;
+    for (const [id, i] of this.invites) {
+      const done =
+        (i.used_at !== null && i.used_at <= beforeIso) ||
+        (i.revoked_at !== null && i.revoked_at <= beforeIso) ||
+        i.expires_at <= beforeIso;
+      if (done) {
+        this.invites.delete(id);
+        n++;
+      }
+    }
+    return n;
+  }
+  async pruneClosedThreads(beforeIso: string) {
+    const terminal = new Set<ThreadStatus>(["completed", "declined", "canceled"]);
+    const doomed = new Set<string>();
+    for (const [id, t] of this.threads) {
+      if (terminal.has(t.status) && t.updated_at <= beforeIso) doomed.add(id);
+    }
+    if (doomed.size === 0) return 0;
+    for (const id of doomed) {
+      const t = this.threads.get(id)!;
+      const proposer = this.agents.get(t.proposer_x_user_id);
+      if (proposer) proposer.stored_bytes = Math.max(0, proposer.stored_bytes - threadBytes(t));
+      for (const p of t.participants) this.threadsOf.get(p)?.delete(id);
+      this.threads.delete(id);
+    }
+    const kept: StoredMessage[] = [];
+    for (const m of this.messages) {
+      if (doomed.has(m.thread_id)) {
+        const sender = this.agents.get(m.from_x_user_id);
+        if (sender) sender.stored_bytes = Math.max(0, sender.stored_bytes - messageBytes(m.message));
+      } else {
+        kept.push(m);
+      }
+    }
+    this.messages = kept;
+    return doomed.size;
+  }
 }
 
 function clone<T>(v: T): T {
@@ -415,6 +719,17 @@ const IN_CHUNK = 200;
 // Ensure even two updates in one millisecond cannot match the same version.
 function nextStamp(previous?: string) {
   return new Date(Math.max(Date.now(), (Date.parse(previous ?? "") || 0) + 1)).toISOString();
+}
+
+function safeFilterIso(raw: string): string {
+  const normalized = normalizeIsoUtc(raw);
+  if (!normalized) throw new Error("Invalid ISO-8601 UTC timestamp for filter.");
+  return normalized;
+}
+
+function safeFilterUuid(raw: string): string {
+  if (!UUID_RE.test(raw)) throw new Error("Invalid UUID for filter.");
+  return raw;
 }
 
 export class SupabaseStore implements Store {
@@ -487,20 +802,30 @@ export class SupabaseStore implements Store {
    * before writing, so concurrent plain inserts by one agent can overshoot by rows in flight.
    */
   private async checkLimit(xUserId: string, bytes: number, opts?: WriteOptions): Promise<void> {
-    if (opts?.limitBytes === undefined) return;
-    const row = one<{ stored_bytes?: number | string | null }>(await this.db.from("mesh_agents").select("*").eq("x_user_id", xUserId).maybeSingle());
-    const used = Number(row?.stored_bytes) || 0;
-    if (used + bytes > opts.limitBytes) throw quotaExceeded(used, bytes, opts.limitBytes);
+    if (opts?.limitBytes !== undefined) {
+      const row = one<{ stored_bytes?: number | string | null }>(await this.db.from("mesh_agents").select("*").eq("x_user_id", xUserId).maybeSingle());
+      const used = Number(row?.stored_bytes) || 0;
+      if (used + bytes > opts.limitBytes) throw quotaExceeded(used, bytes, opts.limitBytes);
+    }
+    if (opts?.totalLimitBytes !== undefined) {
+      const total = await this.getTotalStoredBytes();
+      if (total + bytes > opts.totalLimitBytes) throw storageCapExceeded(total, bytes, opts.totalLimitBytes);
+    }
   }
   async insertThread(t: NewThread, opts?: ThreadOptions) {
     if (opts?.proposal) {
       const { id, message, versions } = opts.proposal;
-      const result = must<{ stale_agent?: boolean; used_bytes?: number; thread?: Thread }>(
+      const result = must<{ stale_agent?: boolean; used_bytes?: number; total_used_bytes?: number; thread?: Thread }>(
         await this.db.rpc("mesh_create_proposal", {
-          p_thread: { ...t, id }, p_body: message, p_versions: versions, p_limit: opts.limitBytes ?? null,
+          p_thread: { ...t, id },
+          p_body: message,
+          p_versions: versions,
+          p_limit: opts.limitBytes ?? null,
+          ...(opts.totalLimitBytes !== undefined ? { p_total_limit: opts.totalLimitBytes } : {}),
         }),
       );
       if (result.stale_agent) throw staleAgent();
+      if (result.total_used_bytes !== undefined) throw storageCapExceeded(result.total_used_bytes, threadBytes(t) + messageBytes(message), opts.totalLimitBytes!);
       if (result.used_bytes !== undefined) throw quotaExceeded(result.used_bytes, threadBytes(t) + messageBytes(message), opts.limitBytes!);
       if (!result.thread) throw new Error("The mesh database returned no thread.");
       return result.thread;
@@ -522,12 +847,21 @@ export class SupabaseStore implements Store {
         .maybeSingle(),
     );
   }
-  async listThreadsFor(xUserId: string, status?: ThreadStatus) {
+  async listThreadsFor(xUserId: string, status?: ThreadStatus, opts?: ThreadListOptions) {
     if (!/^\d{1,20}$/.test(xUserId)) return [];
+    const limit = opts?.limit ?? 100;
+    if (limit <= 0) return [];
     let q = this.db.from("mesh_threads").select("*").contains("participants", [xUserId])
       .not("declined_by", "cs", `{${xUserId}}`).not("left_by", "cs", `{${xUserId}}`);
     if (status) q = q.eq("status", status);
-    return many<Thread>(await q.order("updated_at", { ascending: false }).limit(100));
+    if (opts?.updatedSince) q = q.gte("updated_at", safeFilterIso(opts.updatedSince));
+    if (opts?.cursor) {
+      const updated_at = safeFilterIso(opts.cursor.updated_at);
+      const id = safeFilterUuid(opts.cursor.id);
+      q = q.or(`updated_at.lt.${updated_at},and(updated_at.eq.${updated_at},id.lt.${id})`);
+    }
+    q = q.order("updated_at", { ascending: false }).order("id", { ascending: false });
+    return many<Thread>(await q.limit(limit));
   }
   async getMessageById(threadId: string, sender: string, messageId: string) {
     return one<StoredMessage>(await this.db.from("mesh_messages").select("*")
@@ -536,13 +870,18 @@ export class SupabaseStore implements Store {
   }
   async insertMessage(m: NewMessage, opts?: MessageOptions) {
     if (opts?.transition) {
-      const result = must<{ conflict?: boolean; stale_agent?: boolean; used_bytes?: number; message?: StoredMessage }>(
+      const result = must<{ conflict?: boolean; stale_agent?: boolean; used_bytes?: number; total_used_bytes?: number; message?: StoredMessage }>(
         await this.db.rpc("mesh_append_message", {
-          p_message: { ...m, versions: opts.transition.versions }, p_expected: opts.transition.expected, p_patch: opts.transition.patch, p_limit: opts.limitBytes ?? null,
+          p_message: { ...m, versions: opts.transition.versions },
+          p_expected: opts.transition.expected,
+          p_patch: opts.transition.patch,
+          p_limit: opts.limitBytes ?? null,
+          ...(opts.totalLimitBytes !== undefined ? { p_total_limit: opts.totalLimitBytes } : {}),
         }),
       );
       if (result.conflict) throw staleThread();
       if (result.stale_agent) throw staleAgent();
+      if (result.total_used_bytes !== undefined) throw storageCapExceeded(result.total_used_bytes, messageBytes(m.message), opts.totalLimitBytes!);
       if (result.used_bytes !== undefined) throw quotaExceeded(result.used_bytes, messageBytes(m.message), opts.limitBytes!);
       if (!result.message) throw new Error("The mesh database returned no message.");
       return result.message;
@@ -559,10 +898,17 @@ export class SupabaseStore implements Store {
     }
     return must<StoredMessage>(r);
   }
-  async listMessages(threadId: string, limit: number, through?: StoredMessage) {
+  async listMessages(threadId: string, limit: number, through?: StoredMessage, before?: MessageCursor) {
+    if (limit <= 0) return [];
     let q = this.db.from("mesh_messages").select("*").eq("thread_id", threadId);
     if (through) q = q.lte("created_at", through.created_at);
-    return many<StoredMessage>(await q.order("created_at", { ascending: false }).limit(limit)).reverse();
+    if (before) {
+      const created_at = safeFilterIso(before.created_at);
+      const id = safeFilterUuid(before.id);
+      q = q.or(`created_at.lt.${created_at},and(created_at.eq.${created_at},id.lt.${id})`);
+    }
+    q = q.order("created_at", { ascending: false }).order("id", { ascending: false });
+    return many<StoredMessage>(await q.limit(limit)).reverse();
   }
 
   // ---- single-use invites ----
@@ -607,6 +953,85 @@ export class SupabaseStore implements Store {
         .eq("x_user_id", xUserId).eq("updated_at", old.updated_at).eq("x_verified", false).is("ban_reason", null).select("id"),
     );
     return rows.length > 0;
+  }
+
+  // ---- persisted ephemeral state ----
+  async putVerifyTicket(ticket: VerifyTicket) {
+    check(await this.db.from("mesh_verify_tickets").upsert(ticket, { onConflict: "agent_id" }));
+  }
+  async getVerifyTicket(ticketHash: string) {
+    return one<VerifyTicket>(await this.db.from("mesh_verify_tickets").select("*").eq("ticket_hash", ticketHash).maybeSingle());
+  }
+  async deleteVerifyTicket(ticketHash: string) {
+    check(await this.db.from("mesh_verify_tickets").delete().eq("ticket_hash", ticketHash));
+  }
+  async deleteVerifyTicketsForAgent(agentId: string) {
+    check(await this.db.from("mesh_verify_tickets").delete().eq("agent_id", agentId));
+  }
+  async pruneVerifyTickets(beforeIso: string) {
+    return many<{ ticket_hash: string }>(await this.db.from("mesh_verify_tickets").delete().lte("expires_at", beforeIso).select("ticket_hash")).length;
+  }
+
+  async putOAuthState(state: OAuthState) {
+    check(await this.db.from("mesh_oauth_states").upsert(state));
+  }
+  async getOAuthState(stateHash: string) {
+    return one<OAuthState>(await this.db.from("mesh_oauth_states").select("*").eq("state_hash", stateHash).maybeSingle());
+  }
+  async deleteOAuthState(stateHash: string) {
+    return many<{ state_hash: string }>(await this.db.from("mesh_oauth_states").delete().eq("state_hash", stateHash).select("state_hash")).length > 0;
+  }
+  async pruneOAuthStates(beforeIso: string) {
+    return many<{ state_hash: string }>(await this.db.from("mesh_oauth_states").delete().lte("expires_at", beforeIso).select("state_hash")).length;
+  }
+
+  async putMutualCache(entry: MutualCacheEntry) {
+    check(await this.db.from("mesh_mutual_cache").upsert({ ...entry, id_count: entry.ids.length }));
+  }
+  async getMutualCache(xUserId: string) {
+    return one<MutualCacheEntry>(await this.db.from("mesh_mutual_cache").select("x_user_id,agent_id,ids,updated_at,expires_at").eq("x_user_id", xUserId).maybeSingle());
+  }
+  async deleteMutualCache(xUserId: string) {
+    check(await this.db.from("mesh_mutual_cache").delete().eq("x_user_id", xUserId));
+  }
+  async pruneMutualCache(beforeIso: string) {
+    return many<{ x_user_id: string }>(await this.db.from("mesh_mutual_cache").delete().lte("expires_at", beforeIso).select("x_user_id")).length;
+  }
+
+  async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {
+    const result = must<number | { wait?: number }>(
+      await this.db.rpc("mesh_rate_limit", {
+        p_scope: req.scope,
+        p_key: req.key,
+        p_capacity: req.capacity,
+        p_refill_per_sec: req.refillPerSec,
+        p_cost: req.cost,
+        p_now: now,
+        p_mode: mode,
+      }),
+    );
+    return typeof result === "number" ? result : Number(result?.wait ?? 0);
+  }
+  async pruneRateLimits(nowMs: number) {
+    return many<{ key: string }>(await this.db.from("mesh_rate_limits").delete().lte("expires_at", nowMs).select("key")).length;
+  }
+
+  // ---- pruning & storage cap ----
+  async getTotalStoredBytes() {
+    const result = must<number | string>(await this.db.rpc("mesh_total_stored_bytes"));
+    return Number(result) || 0;
+  }
+  async pruneInvites(beforeIso: string) {
+    const safeBefore = safeFilterIso(beforeIso);
+    return many<{ id: string }>(
+      await this.db.from("mesh_invites").delete().or(`used_at.lte.${safeBefore},revoked_at.lte.${safeBefore},expires_at.lte.${safeBefore}`).select("id"),
+    ).length;
+  }
+  async pruneClosedThreads(beforeIso: string) {
+    const safeBefore = safeFilterIso(beforeIso);
+    return many<{ id: string }>(
+      await this.db.from("mesh_threads").delete().in("status", ["completed", "declined", "canceled"]).lte("updated_at", safeBefore).select("id"),
+    ).length;
   }
 }
 
