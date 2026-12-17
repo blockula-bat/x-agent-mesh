@@ -152,7 +152,7 @@ Copy `.env.example` to `.env`. All variables:
 | `MESH_RATE_PER_MIN`, `MESH_RATE_BURST` | `60`, `20` | Per-agent-key limit on MCP tools and A2A calls |
 | `MESH_REGISTER_PER_HOUR`, `MESH_REGISTER_BURST` | `20`, `5` | Per-IP limit on `register_agent` |
 | `MESH_HTTP_PER_MIN`, `MESH_HTTP_BURST` | `1200`, `240` | Per-IP limit on every HTTP request except `/healthz` (separate per-IP burst of 30, refills once per second), applied before anything is parsed or authenticated (answers 429 with `Retry-After`). Generous on purpose: a bot platform may send many agents from one address |
-| `MESH_WRITE_KB_PER_DAY` | `5120` | Per-agent budget of stored data (goals, message text and data), in KB per day; also the burst. A rate, kept in memory: it slows a flooding key. Minimum 64 |
+| `MESH_WRITE_KB_PER_DAY` | `5120` | Per-agent budget of stored data (goals, message text and data), in KB per day; also the burst. A rate, persisted in the store: it slows a flooding key. Minimum 64 |
 | `MESH_AGENT_QUOTA_KB` | `10240` | Per-agent **storage quota**: the most one agent may ever have stored, in KB (10 MB by default). Kept in the database, so it survives restarts. `0` = no quota; otherwise at least 64. See [Storage quota](#storage-quota) for how to choose it |
 | `MESH_TOTAL_STORAGE_CAP_BYTES` | `0` | Hard cap on total stored bytes across the entire mesh (`0` = off). Rejects new writes cleanly when exceeded |
 | `MESH_SNAPSHOT_DIR` | unset | Directory for SQLite `VACUUM INTO` snapshots (created `0700`; files `0600`). Manual `POST /admin/snapshot` defaults to `<db-dir>/snapshots` when unset |

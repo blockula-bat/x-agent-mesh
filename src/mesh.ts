@@ -5,7 +5,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { dirname, join } from "node:path";
 import { LIMITS, type MeshConfig } from "./config.js";
 import { StoredLimiter } from "./ratelimit.js";
-import { sameHash } from "./store-shared.js";
+import { ISO_TIMESTAMP, normalizeIsoUtc, sameHash, UUID_RE } from "./store-shared.js";
 import { messageBytes, participation, SqliteStore, StoreError, threadBytes, type Agent, type AgentPatch, type Invite, type MessageCursor, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
 import { STATE_TTL_MS, UNVERIFIED_NOTE, XAuth } from "./xauth.js";
@@ -36,7 +36,7 @@ export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex"
 /** Constant-time comparison of two secrets of any length: both are hashed first, so the lengths always match. */
 const sameSecret = (a: string, b: string) => timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 
-export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID = UUID_RE;
 const OPEN: ThreadStatus[] = ["active", "input_required"];
 const TERMINAL: ThreadStatus[] = ["completed", "declined", "canceled"];
 const NO_THREAD = "No such thread, or you are not a participant in it.";
@@ -102,33 +102,45 @@ export interface PruneSummary {
   threads: number;
 }
 
+const BASE64URL = /^[A-Za-z0-9_-]{1,512}$/;
+const MAX_TIMER_MS = 2_147_483_647;
+
 export function encodeThreadCursor(t: Pick<Thread, "updated_at" | "id">): string {
-  return Buffer.from(JSON.stringify({ v: 1, u: t.updated_at, i: t.id })).toString("base64url");
+  const u = normalizeIsoUtc(t.updated_at) ?? new Date(t.updated_at).toISOString();
+  return Buffer.from(JSON.stringify({ v: 1, u, i: t.id })).toString("base64url");
 }
 
 export function decodeThreadCursor(raw: string): { updated_at: string; id: string } {
   try {
-    if (!raw || raw.length > 512) throw new Error();
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
-    if (parsed?.v !== 1 || typeof parsed.u !== "string" || typeof parsed.i !== "string") throw new Error();
-    if (!Number.isFinite(Date.parse(parsed.u)) || !UUID.test(parsed.i)) throw new Error();
-    return { updated_at: parsed.u, id: parsed.i };
+    if (typeof raw !== "string" || !BASE64URL.test(raw)) throw new Error();
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+    const obj = parsed as Record<string, unknown>;
+    if (Object.keys(obj).length !== 3 || obj.v !== 1 || typeof obj.u !== "string" || typeof obj.i !== "string") throw new Error();
+    const updated_at = normalizeIsoUtc(obj.u);
+    if (!updated_at || !UUID.test(obj.i)) throw new Error();
+    return { updated_at, id: obj.i };
   } catch {
     throw new MeshError("invalid", "Invalid pagination cursor.");
   }
 }
 
-export function encodeMessageCursor(m: Pick<StoredMessage, "created_at" | "id">): string {
-  return Buffer.from(JSON.stringify({ v: 1, c: m.created_at, i: m.id })).toString("base64url");
+export function encodeMessageCursor(m: Pick<StoredMessage, "created_at" | "id" | "thread_id">): string {
+  const c = normalizeIsoUtc(m.created_at) ?? new Date(m.created_at).toISOString();
+  return Buffer.from(JSON.stringify({ v: 1, t: m.thread_id, c, i: m.id })).toString("base64url");
 }
 
-export function decodeMessageCursor(raw: string): MessageCursor {
+export function decodeMessageCursor(raw: string, expectedThreadId?: string): MessageCursor {
   try {
-    if (!raw || raw.length > 512) throw new Error();
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Record<string, unknown>;
-    if (parsed?.v !== 1 || typeof parsed.c !== "string" || typeof parsed.i !== "string") throw new Error();
-    if (!Number.isFinite(Date.parse(parsed.c)) || !UUID.test(parsed.i)) throw new Error();
-    return { created_at: parsed.c, id: parsed.i };
+    if (typeof raw !== "string" || !BASE64URL.test(raw)) throw new Error();
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+    const obj = parsed as Record<string, unknown>;
+    if (Object.keys(obj).length !== 4 || obj.v !== 1 || typeof obj.t !== "string" || typeof obj.c !== "string" || typeof obj.i !== "string") throw new Error();
+    const created_at = normalizeIsoUtc(obj.c);
+    if (!created_at || !UUID.test(obj.i) || !UUID.test(obj.t)) throw new Error();
+    if (expectedThreadId !== undefined && obj.t !== expectedThreadId) throw new Error();
+    return { created_at, id: obj.i };
   } catch {
     throw new MeshError("invalid", "Invalid pagination cursor.");
   }
@@ -510,11 +522,18 @@ export class Mesh {
   startMaintenance(): () => void {
     const timers: NodeJS.Timeout[] = [];
     if (this.cfg.prune.intervalMs > 0) {
+      let pruning = false;
       const timer = setInterval(() => {
-        void this.prune().catch(() => {
-          console.error("[x-agent-mesh] periodic prune failed");
-        });
-      }, this.cfg.prune.intervalMs);
+        if (pruning) return;
+        pruning = true;
+        void this.prune()
+          .catch(() => {
+            console.error("[x-agent-mesh] periodic prune failed");
+          })
+          .finally(() => {
+            pruning = false;
+          });
+      }, Math.min(this.cfg.prune.intervalMs, MAX_TIMER_MS));
       timer.unref();
       timers.push(timer);
     }
@@ -529,7 +548,7 @@ export class Mesh {
           } catch {
             console.error("[x-agent-mesh] periodic sqlite snapshot failed");
           }
-        }, this.cfg.snapshot.intervalMs);
+        }, Math.min(this.cfg.snapshot.intervalMs, MAX_TIMER_MS));
         timer.unref();
         timers.push(timer);
       }
@@ -660,21 +679,27 @@ export class Mesh {
     let fresh = 0;
     for (const id of ids) if (!previous?.has(id)) fresh++;
     if (fresh === 0) return;
+    const limited = (wait: number) =>
+      new MeshError(
+        "rate_limited",
+        `This agent has checked as many new X ids for agents as it may for now. Wait ${wait} seconds before supplying a different mutual list; the list you supplied last still works for propose_goal, and re-sending it costs nothing. Do not retry in a loop.`,
+        wait,
+      );
     // Both budgets are looked at before either is charged: an agent that is over its own budget
     // must not be able to drain its address's budget (shared with other agents) by retrying.
     const wait = Math.max(
       await this.mutualLimiter.peek(self.id, fresh),
       ip === undefined ? 0 : await this.mutualIpLimiter.peek(ip, fresh),
     );
-    if (wait === 0) {
-      await this.mutualLimiter.take(self.id, fresh);
-      if (ip !== undefined) await this.mutualIpLimiter.take(ip, fresh);
-    } else {
-      throw new MeshError(
-        "rate_limited",
-        `This agent has checked as many new X ids for agents as it may for now. Wait ${wait} seconds before supplying a different mutual list; the list you supplied last still works for propose_goal, and re-sending it costs nothing. Do not retry in a loop.`,
-        wait,
-      );
+    if (wait > 0) throw limited(wait);
+    const agentWait = await this.mutualLimiter.take(self.id, fresh);
+    if (agentWait > 0) throw limited(agentWait);
+    if (ip !== undefined) {
+      const ipWait = await this.mutualIpLimiter.take(ip, fresh);
+      if (ipWait > 0) {
+        await this.mutualLimiter.refund(self.id, fresh);
+        throw limited(ipWait);
+      }
     }
   }
 
@@ -748,12 +773,16 @@ export class Mesh {
   ): Promise<{ threads: Thread[]; nextCursor: string | null }> {
     let updatedSince: string | undefined;
     if (opts.updatedSince !== undefined) {
-      const ms = Date.parse(opts.updatedSince);
-      if (!Number.isFinite(ms)) throw new MeshError("invalid", "updated_since must be a valid ISO-8601 timestamp.");
-      updatedSince = new Date(ms).toISOString();
+      const raw = opts.updatedSince;
+      const ms = Date.parse(raw);
+      if (!ISO_TIMESTAMP.test(raw) || !Number.isFinite(ms)) {
+        throw new MeshError("invalid", "updated_since must be a valid ISO-8601 timestamp.");
+      }
+      updatedSince = normalizeIsoUtc(raw) ?? new Date(ms).toISOString();
     }
     const cursor = opts.cursor !== undefined ? decodeThreadCursor(opts.cursor) : undefined;
-    const limit = Math.min(Math.max(1, Math.floor(opts.limit ?? LIMITS.threadsDefault)), LIMITS.threadsMax);
+    const rawLimit = opts.limit ?? LIMITS.threadsDefault;
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.floor(rawLimit)), LIMITS.threadsMax) : LIMITS.threadsDefault;
     const rows = (
       await this.store.listThreadsFor(self.x_user_id, opts.status, { limit: limit + 1, updatedSince, cursor })
     ).filter((t) => participates(t, self.x_user_id));
@@ -774,8 +803,8 @@ export class Mesh {
     cursor?: string,
   ): Promise<{ thread: Thread; messages: StoredMessage[]; nextCursor: string | null }> {
     await this.thread(self, threadId);
-    const before = cursor !== undefined ? decodeMessageCursor(cursor) : undefined;
-    const n = Math.min(Math.max(1, Math.floor(limit)), LIMITS.readMax);
+    const before = cursor !== undefined ? decodeMessageCursor(cursor, threadId) : undefined;
+    const n = Number.isFinite(limit) ? Math.min(Math.max(1, Math.floor(limit)), LIMITS.readMax) : LIMITS.readDefault;
     const rows = await this.store.listMessages(threadId, n + 1, undefined, before);
     const hasMore = rows.length > n;
     const page = hasMore ? rows.slice(1) : rows;
@@ -815,7 +844,7 @@ export class Mesh {
 
   private pendingMessages = new Map<string, Promise<Delivery>>();
 
-  /** Join overlapping retries before spending the in-memory write budget. The store arbitrates
+  /** Join overlapping retries before spending the persisted write budget. The store arbitrates
    * between processes and persists the original state for retries after a restart. */
   private async deliver(self: Agent, threadId: string, input: {
     messageId?: string;

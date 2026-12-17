@@ -41,7 +41,7 @@ This document compares **Option A: Staying on SQLite on a Fly Volume with automa
 - **Free Tier**:
   - 0.5 GB storage, 190 compute hours/month (on 0.25 CU), 1 project, 24h PITR.
   - At low/invite-only v0 traffic with scale-to-zero, **$0/month** for DB (plus ~$0–$2/month for Fly VM, and you can drop the Fly Volume).
-  - **Caveat**: 0.5 GB storage is smaller than the current 1 GB Fly volume, and 190 compute hours/month can be exceeded if background polling/health checks keep the DB awake (note: `/healthz` currently does not hit the DB, which helps, but periodic pruning/rate-limit writes will wake Neon compute!).
+  - **Caveat**: 0.5 GB storage is smaller than the current 1 GB Fly volume, and 190 compute hours/month can be exceeded if background polling/health checks keep the DB awake (note: `/healthz` currently uses a DB-backed `StoredLimiter` for its per-IP limit, so Fly health checks plus periodic pruning would keep Neon compute awake unless `/healthz` uses an in-memory limiter!).
 - **Launch / Paid Tier**:
   - Starts around **$19/month** (10 GB storage, 300 compute hours included, 7-day PITR) or usage-based compute (~$0.16/CU-hour + $0.35/GB-month storage).
   - **Total**: **$0/month on Free** (with storage & compute-hour caps) or **$19+/month on Paid**.
@@ -70,7 +70,7 @@ This document compares **Option A: Staying on SQLite on a Fly Volume with automa
    - Store the pooled connection string as a Fly secret (`DATABASE_URL`).
 2. **Schema Setup**:
    - Apply the existing Postgres DDL from `supabase/migrations/*.sql` (stripping any Supabase-specific `anon`/`authenticated` role grants if those roles do not exist in Neon, or creating least-privilege roles).
-   - Verify all tables (`mesh_agents`, `mesh_threads`, `mesh_messages`, `mesh_invites`, `mesh_admin_audit`, `mesh_verify_tickets`, `mesh_oauth_states`, `mesh_mutual_cache`, `mesh_rate_limits`) and RPCs (`mesh_register`, `mesh_create_proposal`, `mesh_append_message`, `mesh_rate_limit`).
+   - Verify all tables (`mesh_agents`, `mesh_threads`, `mesh_messages`, `mesh_invites`, `mesh_admin_audit`, `mesh_verify_tickets`, `mesh_oauth_states`, `mesh_mutual_cache`, `mesh_rate_limits`) and RPCs (`mesh_register`, `mesh_create_proposal`, `mesh_append_message`, `mesh_rate_limit`, `mesh_total_stored_bytes`).
 3. **Implement `PostgresStore`**:
    - Add a `src/postgres-store.ts` implementing `Store` using `@neondatabase/serverless` (`Pool` or `neon()`), sharing row-mapping and error handling patterns with `SupabaseStore`.
    - Wire `createStore()` in `src/store.ts` to select `PostgresStore` when `DATABASE_URL` is set.

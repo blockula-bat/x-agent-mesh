@@ -3,7 +3,7 @@
 import { loadConfig, xOAuthConfigured } from "./config.js";
 import { createHttpServer } from "./http.js";
 import { Mesh } from "./mesh.js";
-import { createStore } from "./store.js";
+import { createStore, SqliteStore } from "./store.js";
 
 const cfg = loadConfig();
 const mesh = new Mesh(createStore(), cfg);
@@ -25,7 +25,16 @@ server.listen(port, host, () => {
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
     stopMaintenance();
-    server.close(() => process.exit(0));
+    server.close(() => {
+      if (mesh.store instanceof SqliteStore) {
+        try {
+          mesh.store.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      process.exit(0);
+    });
     setTimeout(() => process.exit(0), 3000).unref();
   });
 }

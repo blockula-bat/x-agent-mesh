@@ -2,7 +2,7 @@
 // periodic pruning (invites, tickets, OAuth states, mutual cache, rate limits, old closed threads),
 // and total storage cap (MESH_TOTAL_STORAGE_CAP_BYTES).
 import { execFile } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -114,6 +114,129 @@ describe("SQLite durability & snapshots", () => {
     });
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toBe("invalid");
+  });
+
+  it("rejects snapshot path traversal, symlinks, root, and scrubs OAuth PKCE secrets from snapshots", async () => {
+    const file = dbFile();
+    const store = new SqliteStore(file);
+    try {
+      // Path traversal, root, and control chars rejected by both loadConfig and store.snapshot
+      for (const bad of ["../escape", `${tmp}/sub/../../escape`, "/", `${tmp}/bad\0dir`, `${tmp}/bad\ndir`]) {
+        expect(() => loadConfig({ MESH_SNAPSHOT_DIR: bad }), bad).toThrow();
+        expect(() => store.snapshot(bad), bad).toThrow();
+      }
+      // Symlink snapshot directory rejected
+      const realTarget = snapDir();
+      mkdirSync(realTarget, { mode: 0o700 });
+      const linkDir = join(tmp, `snap-link-${++seq}`);
+      symlinkSync(realTarget, linkDir);
+      expect(() => store.snapshot(linkDir)).toThrow(/Unsafe snapshot directory/);
+
+      // Pre-existing loose directory permissions (0755) are tightened to 0700 before VACUUM INTO
+      const looseDir = snapDir();
+      mkdirSync(looseDir, { mode: 0o755 });
+      chmodSync(looseDir, 0o755);
+
+      // Put an active PKCE verifier secret and verification ticket into SQLite
+      const pkceSecret = "super-secret-pkce-verifier-9f8e7d6c5b4a32109876543210";
+      await store.putOAuthState({
+        state_hash: "statehash1",
+        verifier: pkceSecret,
+        cookie_hash: "cookiehash1",
+        ticket_hash: "tickethash1",
+        agent_id: "00000000-0000-4000-8000-000000000010",
+        x_user_id: "1",
+        expires_at: "2026-12-18T00:00:00.000Z",
+        created_at: "2026-12-17T00:00:00.000Z",
+      });
+      await store.putVerifyTicket({
+        ticket_hash: "tickethash1",
+        agent_id: "00000000-0000-4000-8000-000000000010",
+        x_user_id: "1",
+        x_handle: "alice",
+        display_name: null,
+        agent_version: "2026-12-17T00:00:00.000Z",
+        expires_at: "2026-12-18T00:00:00.000Z",
+        created_at: "2026-12-17T00:00:00.000Z",
+      });
+
+      const snap = store.snapshot(looseDir);
+      expect(statSync(looseDir).mode & 0o777).toBe(0o700);
+      expect(statSync(snap.path).mode & 0o777).toBe(0o600);
+
+      // Raw snapshot file bytes must not contain the plaintext PKCE verifier
+      const rawBytes = readFileSync(snap.path);
+      expect(rawBytes.includes(Buffer.from(pkceSecret, "utf8"))).toBe(false);
+
+      // Restored snapshot has empty OAuth state & verify ticket tables, while live DB retains them
+      const restored = new SqliteStore(snap.path);
+      expect(await restored.getOAuthState("statehash1")).toBeNull();
+      expect(await restored.getVerifyTicket("tickethash1")).toBeNull();
+      restored.close();
+      expect((await store.getOAuthState("statehash1"))?.verifier).toBe(pkceSecret);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("exposes POST /admin/prune (audited, operator-only) and CLI prune command", async () => {
+    const file = dbFile();
+    let t = 1_800_000_000_000;
+    const store = new SqliteStore(file);
+    const mesh = new Mesh(store, testConfig({ adminToken: "op-secret", prune: { intervalMs: 0, inviteRetentionMs: 0, closedThreadRetentionMs: 0 } }), () => t);
+    const base = await serve(mesh);
+    try {
+      const inv = await mesh.mintInvite({ ip: "127.0.0.1", adminToken: "op-secret" }, { expires_in_days: 1 });
+      await mesh.revokeInvite({ ip: "127.0.0.1", adminToken: "op-secret" }, inv.invite.id);
+      t += 1000;
+
+      const unauth = await realFetch(`${base}/admin/prune`, { method: "POST" });
+      expect(unauth.status).toBe(401);
+
+      const okRes = await realFetch(`${base}/admin/prune`, {
+        method: "POST",
+        headers: { "X-Mesh-Admin-Token": "op-secret" },
+      });
+      expect(okRes.status).toBe(200);
+      const body = (await okRes.json()) as { ok: boolean; pruned: { invites: number } };
+      expect(body.ok).toBe(true);
+      expect(body.pruned.invites).toBe(1);
+
+      const audits = await store.listAudit(10);
+      expect(audits.some((a) => a.action === "db.prune")).toBe(true);
+
+      const cliPath = resolve("scripts/invite-cli.mjs");
+      const { stdout } = await execFileAsync(process.execPath, [cliPath, "prune"], {
+        env: { ...process.env, MESH_URL: base, MESH_ADMIN_TOKEN: "op-secret" },
+      });
+      expect(JSON.parse(stdout)).toMatchObject({ ok: true, pruned: expect.any(Object) });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("does not restore untrusted mesh_meta marks during SQLite pruneClosedThreads", async () => {
+    const file = dbFile();
+    const store1 = new SqliteStore(file);
+    const mesh1 = new Mesh(store1, testConfig());
+    const alice = await register(mesh1, "1", "alice");
+    const bob = await register(mesh1, "2", "bob");
+    const p1 = await call(mesh1, alice.ctx, "propose_goal", { goal: "Old closed", participant_x_user_ids: ["2"], follower_ids: ["2"], following_ids: ["2"] });
+    const p2 = await call(mesh1, alice.ctx, "propose_goal", { goal: "Still open", participant_x_user_ids: ["2"] });
+    await call(mesh1, bob.ctx, "leave_thread", { thread_id: p1.body.thread.thread_id });
+    expect(p2.isError).toBe(false);
+
+    // Simulate missing/invalidated mesh_meta marks + corrupted stored_bytes
+    (store1 as any).db.exec("delete from mesh_meta; update mesh_agents set stored_bytes = 999999 where x_user_id = '1'");
+    const pruned = await store1.pruneClosedThreads("2999-01-01T00:00:00.000Z");
+    expect(pruned).toBe(1);
+    store1.close();
+
+    // Next start must still run a full recount and repair stored_bytes!
+    const store2 = new SqliteStore(file);
+    expect(store2.usageAtStart.mode).toBe("full");
+    expect(store2.usageAtStart.corrected).toBe(1);
+    store2.close();
   });
 });
 
@@ -312,5 +435,11 @@ describe("config env vars for durability, pruning, and storage cap", () => {
     expect(custom.totalStorageCapBytes).toBe(524288000);
     expect(custom.snapshot).toEqual({ dir: "/data/snaps", intervalMs: 30 * 60_000, retention: 14 });
     expect(custom.prune).toEqual({ intervalMs: 0, inviteRetentionMs: 0, closedThreadRetentionMs: 0 });
+    expect(() => loadConfig({ MESH_TOTAL_STORAGE_CAP_BYTES: "1e30" })).toThrow(/safe integer/);
+
+    // Large maintenance intervals clamp safely instead of overflowing Node's 32-bit timer limit.
+    const huge = new Mesh(new MemoryStore(), testConfig({ prune: { intervalMs: 90 * 86_400_000, inviteRetentionMs: 0, closedThreadRetentionMs: 0 } }));
+    const stop = huge.startMaintenance();
+    stop();
   });
 });

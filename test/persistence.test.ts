@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { testConfig } from "../src/config.js";
-import { createHttpServer } from "../src/http.js";
 import { Mesh } from "../src/mesh.js";
 import { SqliteStore } from "../src/store.js";
 import { call, register } from "./helpers.js";
@@ -151,9 +150,7 @@ describe("persisted ephemeral state across store close/reopen", () => {
     expect((await call(mesh1, aliceCtx, "list_threads")).isError).toBe(false);
     expect((await call(mesh1, aliceCtx, "list_threads")).isError).toBe(false);
 
-    const server1 = createHttpServer(mesh1);
     const base1 = await serve(mesh1);
-    server1.close();
     for (let i = 0; i < 3; i++) {
       expect((await realFetch(`${base1}/.well-known/agent-card.json`)).status).toBe(200);
     }
@@ -183,5 +180,39 @@ describe("persisted ephemeral state across store close/reopen", () => {
     expect(limitedHttp.status).toBe(429);
 
     store2.close();
+  });
+
+  it("enforces mutualRate and mutualIpRate safely under concurrent async calls and refunds on IP refusal", async () => {
+    const file = dbFile();
+    const store = new SqliteStore(file);
+    try {
+      const cfg = testConfig({
+        mutualRate: { capacity: 10, refillPerSec: 0.001 },
+        mutualIpRate: { capacity: 10, refillPerSec: 0.001 },
+      });
+      const mesh = new Mesh(store, cfg, () => 1_800_000_000_000);
+      const alice = await register(mesh, "1", "alice");
+      const bob = await register(mesh, "2", "bob");
+      const idsA = ["10", "11", "12", "13", "14", "15"];
+      const idsB = ["20", "21", "22", "23", "24", "25"];
+
+      // Two concurrent calls from two agents sharing one IP (total 12 > IP capacity 10).
+      // One must succeed and one must be rate_limited; the refused agent's own budget must be refunded!
+      const [r1, r2] = await Promise.all([
+        call(mesh, { ...alice.ctx, ip: "5.5.5.5" }, "list_mutual_agents", { follower_ids: idsA, following_ids: idsA }),
+        call(mesh, { ...bob.ctx, ip: "5.5.5.5" }, "list_mutual_agents", { follower_ids: idsB, following_ids: idsB }),
+      ]);
+      const okCount = [r1, r2].filter((r) => !r.isError).length;
+      const limitedRes = [r1, r2].find((r) => r.isError);
+      expect(okCount).toBe(1);
+      expect(limitedRes?.body.error).toBe("rate_limited");
+
+      // The refused agent still has its full per-agent mutual budget when calling from a different IP
+      const loser = r1.isError ? { ctx: alice.ctx, ids: idsA } : { ctx: bob.ctx, ids: idsB };
+      const retryOtherIp = await call(mesh, { ...loser.ctx, ip: "6.6.6.6" }, "list_mutual_agents", { follower_ids: loser.ids, following_ids: loser.ids });
+      expect(retryOtherIp.isError).toBe(false);
+    } finally {
+      store.close();
+    }
   });
 });

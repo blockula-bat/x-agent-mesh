@@ -6,7 +6,7 @@
 // A mesh thread is an A2A Task: task id = context id = thread id.
 import { z } from "zod";
 import { LIMITS } from "./config.js";
-import { Mesh, MeshError, messageContent, type CallContext } from "./mesh.js";
+import { decodeMessageCursor, Mesh, MeshError, messageContent, type CallContext } from "./mesh.js";
 import type { Agent, StoredMessage, Thread, ThreadStatus } from "./store.js";
 import { clean, UNTRUSTED_NOTE } from "./untrusted.js";
 import { UNVERIFIED_NOTE } from "./xauth.js";
@@ -221,7 +221,11 @@ const failure = (id: unknown, code: number, message: string, data?: unknown, sta
 });
 
 async function history(mesh: Mesh, self: Agent, threadId: string, length: number | undefined, cursor?: string) {
-  if (length === 0) return toTask(await mesh.thread(self, threadId), [], null);
+  if (length === 0) {
+    const t = await mesh.thread(self, threadId);
+    if (cursor !== undefined) decodeMessageCursor(cursor, threadId);
+    return toTask(t, [], null);
+  }
   const r = await mesh.messages(self, threadId, length ?? LIMITS.readDefault, cursor);
   return toTask(r.thread, r.messages, r.nextCursor);
 }
@@ -294,7 +298,7 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
         break;
       }
       case "tasks/list": {
-        const p = parse(listParams, r.params) ?? {};
+        const p = parse(listParams, r.params ?? undefined) ?? {};
         const rList = await mesh.listThreads(self, {
           status: p.status,
           updatedSince: p.updated_since,

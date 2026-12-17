@@ -57,23 +57,26 @@ export function stepBucket(
   current?: { tokens: number; updated_at: number },
 ): { wait: number; next?: RateBucket } {
   const need = req.cost;
-  const tokens = current ? available(req, now, current.tokens, current.updated_at) : req.capacity;
+  const at = current ? Math.max(now, current.updated_at) : now;
+  const tokens = current ? available(req, at, current.tokens, current.updated_at) : req.capacity;
+  const waitFor = (rem: number) =>
+    req.refillPerSec > 0 ? Math.max(1, Math.ceil((need - rem) / req.refillPerSec)) : 86_400;
   const expires = (rem: number) =>
-    req.refillPerSec > 0 ? now + Math.ceil(((req.capacity - rem) / req.refillPerSec) * 1000) : now + 86_400_000;
+    req.refillPerSec > 0 ? at + Math.ceil(((req.capacity - rem) / req.refillPerSec) * 1000) : at + 86_400_000;
   if (mode === "peek") {
-    return { wait: tokens >= need ? 0 : Math.max(1, Math.ceil((need - tokens) / req.refillPerSec)) };
+    return { wait: tokens >= need ? 0 : waitFor(tokens) };
   }
   if (mode === "refund") {
     if (!current) return { wait: 0 };
     const nextTokens = Math.min(req.capacity, tokens + Math.max(0, req.cost));
-    return { wait: 0, next: { tokens: nextTokens, updated_at: now, expires_at: expires(nextTokens) } };
+    return { wait: 0, next: { tokens: nextTokens, updated_at: at, expires_at: expires(nextTokens) } };
   }
   if (tokens >= need) {
     const nextTokens = tokens - need;
-    return { wait: 0, next: { tokens: nextTokens, updated_at: now, expires_at: expires(nextTokens) } };
+    return { wait: 0, next: { tokens: nextTokens, updated_at: at, expires_at: expires(nextTokens) } };
   }
-  const wait = Math.max(1, Math.ceil((need - tokens) / req.refillPerSec));
-  return { wait, next: current ? { tokens, updated_at: now, expires_at: expires(tokens) } : undefined };
+  const wait = waitFor(tokens);
+  return { wait, next: current ? { tokens, updated_at: at, expires_at: expires(tokens) } : undefined };
 }
 
 export class RateLimiter {

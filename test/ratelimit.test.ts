@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadConfig, LIMITS } from "../src/config.js";
-import { DEFAULT_MAX_KEYS, RateLimiter } from "../src/ratelimit.js";
+import { DEFAULT_MAX_KEYS, RateLimiter, stepBucket } from "../src/ratelimit.js";
 import { activeThread, call, newMesh, register, trio } from "./helpers.js";
 
 describe("RateLimiter", () => {
@@ -82,6 +82,20 @@ describe("RateLimiter", () => {
     expect(rl.take(long)).toBe(0);
     expect(rl.take(`${"x".repeat(128)}different-tail`)).toBeGreaterThan(0); // same bucket after the cut
     expect(JSON.stringify([...(rl as any).buckets.keys()]).length).toBeLessThan(200);
+  });
+
+  it("stepBucket handles zero refillPerSec without Infinity and keeps updated_at monotonic on clock rollback", () => {
+    const req = { scope: "s", key: "k", capacity: 1, refillPerSec: 0, cost: 1 };
+    const first = stepBucket(req, 10_000, "take");
+    expect(first.wait).toBe(0);
+    expect(first.next?.tokens).toBe(0);
+    const second = stepBucket(req, 5_000, "take", first.next);
+    expect(Number.isFinite(second.wait)).toBe(true);
+    expect(second.wait).toBe(86_400);
+    // Backwards clock must not move updated_at backwards
+    expect(second.next?.updated_at).toBe(10_000);
+    const peeked = stepBucket(req, 5_000, "peek", first.next);
+    expect(peeked.wait).toBe(86_400);
   });
 });
 

@@ -92,11 +92,22 @@ describe.each(["memory", "sqlite"] as const)("pagination & filtering (%s)", (kin
       expect(activeSince2.body.threads.map((t: any) => t.thread_id)).toEqual([created[3]!.id]);
       expect(activeSince2.body.next_cursor).toBeNull();
 
-      // Rejects invalid cursor and invalid updated_since
-      expect((await call(mesh, alice.ctx, "list_threads", { cursor: "not-a-valid-cursor" })).body.error).toBe("invalid");
-      expect((await call(mesh, alice.ctx, "list_threads", { updated_since: "not-a-date" })).body.error).toBe("invalid");
-      const badA2a = await a2aCall(mesh, alice.ctx, "tasks/list", { cursor: "bad" });
+      // Rejects invalid cursor, tampered/injection cursors, and permissive non-ISO updated_since
+      const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
+      const injectedThreadCursor = b64({ v: 1, u: "2026-01-01 (x),id.not.is.null", i: "00000000-0000-4000-8000-000000000001" });
+      const offsetThreadCursor = b64({ v: 1, u: "2026-01-01T00:00:00+02:00", i: "00000000-0000-4000-8000-000000000001" });
+      const extraFieldCursor = b64({ v: 1, u: "2026-01-01T00:00:00Z", i: "00000000-0000-4000-8000-000000000001", x: 1 });
+      for (const bad of ["not-a-valid-cursor", injectedThreadCursor, offsetThreadCursor, extraFieldCursor, `${activeSince.body.next_cursor}!!!`]) {
+        expect((await call(mesh, alice.ctx, "list_threads", { cursor: bad })).body.error, bad).toBe("invalid");
+      }
+      for (const badDate of ["not-a-date", "Jan 1 2026", "2026-01-01,id.neq.0", "1"]) {
+        expect((await call(mesh, alice.ctx, "list_threads", { updated_since: badDate })).body.error, badDate).toBe("invalid");
+      }
+      const badA2a = await a2aCall(mesh, alice.ctx, "tasks/list", { cursor: injectedThreadCursor });
       expect((badA2a.body as any).error.code).toBe(-32602);
+      // tasks/list accepts null or omitted params
+      const nullParams = await a2aCall(mesh, alice.ctx, "tasks/list", null);
+      expect((nullParams.body as any).result.tasks).toHaveLength(7);
     } finally {
       cleanup();
     }
@@ -160,10 +171,69 @@ describe.each(["memory", "sqlite"] as const)("pagination & filtering (%s)", (kin
         "Update 6",
       ]);
 
-      // Rejects invalid cursor
+      // Rejects invalid cursor, tampered injection cursor, and cross-thread cursor reuse
       expect((await call(mesh, alice.ctx, "read_thread", { thread_id: tid, cursor: "bad-cursor" })).body.error).toBe("invalid");
       const badGet = await a2aCall(mesh, alice.ctx, "tasks/get", { id: tid, cursor: "bad-cursor" });
       expect((badGet.body as any).error.code).toBe(-32602);
+      const badGetZero = await a2aCall(mesh, alice.ctx, "tasks/get", { id: tid, historyLength: 0, cursor: "bad-cursor" });
+      expect((badGetZero.body as any).error.code).toBe(-32602);
+
+      // Cursor from thread 1 must be rejected on thread 2
+      const prop2 = await call(mesh, alice.ctx, "propose_goal", { goal: "Second thread", participant_x_user_ids: ["2"] });
+      const tid2 = prop2.body.thread.thread_id as string;
+      const p1First = await call(mesh, alice.ctx, "read_thread", { thread_id: tid, limit: 2 });
+      expect(p1First.body.next_cursor).toBeTruthy();
+      expect((await call(mesh, alice.ctx, "read_thread", { thread_id: tid2, cursor: p1First.body.next_cursor })).body.error).toBe("invalid");
+      const crossA2a = await a2aCall(mesh, alice.ctx, "tasks/get", { id: tid2, cursor: p1First.body.next_cursor });
+      expect((crossA2a.body as any).error.code).toBe(-32602);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("paginates deterministically without skipping rows when timestamps tie", async () => {
+    const { store, cleanup } = makeStore();
+    try {
+      const mesh = new Mesh(store, testConfig());
+      const alice = await register(mesh, "1", "alice");
+      await register(mesh, "2", "bob");
+      const p1 = await call(mesh, alice.ctx, "propose_goal", {
+        goal: "Tied A", participant_x_user_ids: ["2"], follower_ids: ["2"], following_ids: ["2"],
+      });
+      const p2 = await call(mesh, alice.ctx, "propose_goal", {
+        goal: "Tied B", participant_x_user_ids: ["2"],
+      });
+      const id1 = p1.body.thread.thread_id as string;
+      const id2 = p2.body.thread.thread_id as string;
+
+      // Force identical updated_at on both threads and identical created_at on two messages in id1
+      const tieTs = "2026-12-17T10:00:00.000Z";
+      await store.insertMessage({ thread_id: id1, from_x_user_id: "1", kind: "update", needs_human: false, message: { kind: "message", role: "agent", parts: [{ kind: "text", text: "Second msg" }], messageId: "m-tie-2" } });
+      if (store instanceof SqliteStore) {
+        (store as any).db.prepare("update mesh_threads set updated_at = ? where id in (?, ?)").run(tieTs, id1, id2);
+        (store as any).db.prepare("update mesh_messages set created_at = ? where thread_id = ?").run(tieTs, id1);
+      } else {
+        for (const id of [id1, id2]) (store as any).threads.get(id).updated_at = tieTs;
+        for (const m of (store as any).messages) if (m.thread_id === id1) m.created_at = tieTs;
+      }
+
+      // Thread pagination: limit=1 across 2 tied threads must visit both without skipping or duplicating
+      const tPage1 = await call(mesh, alice.ctx, "list_threads", { limit: 1 });
+      expect(tPage1.body.threads).toHaveLength(1);
+      expect(tPage1.body.next_cursor).toBeTruthy();
+      const tPage2 = await call(mesh, alice.ctx, "list_threads", { limit: 1, cursor: tPage1.body.next_cursor });
+      expect(tPage2.body.threads).toHaveLength(1);
+      expect(tPage2.body.next_cursor).toBeNull();
+      expect(new Set([tPage1.body.threads[0].thread_id, tPage2.body.threads[0].thread_id])).toEqual(new Set([id1, id2]));
+
+      // Message pagination: limit=1 across 2 tied messages must visit both without skipping or duplicating
+      const mPage1 = await call(mesh, alice.ctx, "read_thread", { thread_id: id1, limit: 1 });
+      expect(mPage1.body.messages).toHaveLength(1);
+      expect(mPage1.body.next_cursor).toBeTruthy();
+      const mPage2 = await call(mesh, alice.ctx, "read_thread", { thread_id: id1, limit: 1, cursor: mPage1.body.next_cursor });
+      expect(mPage2.body.messages).toHaveLength(1);
+      expect(mPage2.body.next_cursor).toBeNull();
+      expect(mPage1.body.messages[0].message_id).not.toBe(mPage2.body.messages[0].message_id);
     } finally {
       cleanup();
     }

@@ -89,9 +89,10 @@ describe("SupabaseStore (mocked client)", () => {
     const { db, queries } = mockClient([ok([]), ok([{ id: "m2" }, { id: "m1" }])]);
     const store = new SupabaseStore(db);
     await store.listThreadsFor("1", "active");
-    expect(queries[0]!.calls).toEqual([["select", "*"], ["contains", "participants", ["1"]], ["not", "declined_by", "cs", "{1}"], ["not", "left_by", "cs", "{1}"], ["eq", "status", "active"], ["order", "updated_at", { ascending: false }], ["limit", 100]]);
+    expect(queries[0]!.calls).toEqual([["select", "*"], ["contains", "participants", ["1"]], ["not", "declined_by", "cs", "{1}"], ["not", "left_by", "cs", "{1}"], ["eq", "status", "active"], ["order", "updated_at", { ascending: false }], ["order", "id", { ascending: false }], ["limit", 100]]);
     const msgs = await store.listMessages("t", 2);
     expect(msgs.map((m) => m.id)).toEqual(["m1", "m2"]);
+    expect(queries[1]!.calls).toContainEqual(["order", "id", { ascending: false }]);
     expect(queries[1]!.calls).toContainEqual(["limit", 2]);
   });
 
@@ -179,12 +180,10 @@ it("checks the complete Supabase proposal quota and registration versions in one
 
 it("supports persisted ephemeral state, pruning, total storage cap, and pagination on SupabaseStore", async () => {
   const { db, queries } = mockClient([
-    ok(null), // delete prior ticket
-    ok(null), // upsert ticket
+    ok(null), // atomic upsert ticket onConflict agent_id
     ok({ ticket_hash: "th" }), // get ticket
     ok([{ id: "i1" }]), // pruneInvites
     ok([{ id: "t1" }]), // pruneClosedThreads
-    ok([{ stored_bytes: 900 }, { stored_bytes: 200 }]), // getTotalStoredBytes
     ok([]), // listThreadsFor with updatedSince + cursor
     ok([{ id: "m2" }, { id: "m1" }]), // listMessages with before cursor
   ]);
@@ -193,24 +192,49 @@ it("supports persisted ephemeral state, pruning, total storage cap, and paginati
     ticket_hash: "th", agent_id: "a1", x_user_id: "1", x_handle: "alice",
     display_name: null, agent_version: "v1", expires_at: "2026-12-18T00:00:00.000Z", created_at: "2026-12-17T00:00:00.000Z",
   });
+  expect(queries[0]!.calls).toEqual([["upsert", expect.objectContaining({ ticket_hash: "th", agent_id: "a1" }), { onConflict: "agent_id" }]]);
   expect((await s.getVerifyTicket("th"))?.ticket_hash).toBe("th");
   expect(await s.pruneInvites("2026-12-01T00:00:00.000Z")).toBe(1);
   expect(await s.pruneClosedThreads("2026-09-01T00:00:00.000Z")).toBe(1);
-  expect(await s.getTotalStoredBytes()).toBe(1100);
   await s.listThreadsFor("1", undefined, {
     limit: 10,
     updatedSince: "2026-12-01T00:00:00.000Z",
-    cursor: { updated_at: "2026-12-10T00:00:00.000Z", id: "00000000-0000-4000-8000-000000000001" },
+    cursor: { updated_at: "2026-12-10T00:00:00.123456+00:00", id: "00000000-0000-4000-8000-000000000001" },
   });
-  expect(queries[6]!.calls).toContainEqual(["gte", "updated_at", "2026-12-01T00:00:00.000Z"]);
-  expect(queries[6]!.calls).toContainEqual(["limit", 10]);
+  expect(queries[4]!.calls).toContainEqual(["gte", "updated_at", "2026-12-01T00:00:00.000Z"]);
+  expect(queries[4]!.calls).toContainEqual(["or", "updated_at.lt.2026-12-10T00:00:00.123456Z,and(updated_at.eq.2026-12-10T00:00:00.123456Z,id.lt.00000000-0000-4000-8000-000000000001)"]);
+  expect(queries[4]!.calls).toContainEqual(["limit", 10]);
   const msgs = await s.listMessages("t1", 5, undefined, { created_at: "2026-12-10T00:00:00.000Z", id: "00000000-0000-4000-8000-000000000002" });
   expect(msgs.map((m) => m.id)).toEqual(["m1", "m2"]);
 
-  const rpc = vi.fn().mockResolvedValueOnce(ok(7));
-  const rateStore = new SupabaseStore({ rpc } as unknown as SupabaseClient);
-  expect(await rateStore.rate({ scope: "agent", key: "a1", capacity: 10, refillPerSec: 1, cost: 1 }, 1000, "take")).toBe(7);
+  // Defense-in-depth: SupabaseStore refuses non-ISO or PostgREST-injected filter strings before building .or()
+  await expect(s.listThreadsFor("1", undefined, { cursor: { updated_at: "2026-01-01,id.not.is.null", id: "00000000-0000-4000-8000-000000000001" } })).rejects.toThrow(/ISO-8601/);
+  await expect(s.listMessages("t1", 5, undefined, { created_at: "2026-01-01T00:00:00Z", id: "not-a-uuid" })).rejects.toThrow(/UUID/);
+  await expect(s.pruneInvites("2026-01-01,id.not.is.null")).rejects.toThrow(/ISO-8601/);
+
+  const rpc = vi.fn()
+    .mockResolvedValueOnce(ok(7))
+    .mockResolvedValueOnce(ok(1100))
+    .mockResolvedValueOnce(ok({ total_used_bytes: 950 }))
+    .mockResolvedValueOnce(ok({ total_used_bytes: 980 }));
+  const rpcStore = new SupabaseStore({ rpc } as unknown as SupabaseClient);
+  expect(await rpcStore.rate({ scope: "agent", key: "a1", capacity: 10, refillPerSec: 1, cost: 1 }, 1000, "take")).toBe(7);
   expect(rpc).toHaveBeenCalledWith("mesh_rate_limit", {
     p_scope: "agent", p_key: "a1", p_capacity: 10, p_refill_per_sec: 1, p_cost: 1, p_now: 1000, p_mode: "take",
+  });
+  expect(await rpcStore.getTotalStoredBytes()).toBe(1100);
+  expect(rpc).toHaveBeenCalledWith("mesh_total_stored_bytes");
+
+  const t = { goal: "hello", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" as const };
+  const proposal = { id: "thread", message: { messageId: "first" }, versions: { "1": "s", "2": "r" } };
+  await expect(rpcStore.insertThread(t, { proposal, totalLimitBytes: 1000 })).rejects.toMatchObject({ code: "storage_cap_exceeded", usage: { usedBytes: 950, limitBytes: 1000 } });
+  expect(rpc).toHaveBeenCalledWith("mesh_create_proposal", {
+    p_thread: { ...t, id: "thread" }, p_body: proposal.message, p_versions: proposal.versions, p_limit: null, p_total_limit: 1000,
+  });
+
+  const m = { thread_id: "t", from_x_user_id: "2", kind: "update" as const, needs_human: false, message: { messageId: "m1" } };
+  await expect(rpcStore.insertMessage(m, { totalLimitBytes: 1000, transition: { expected: "v1", patch: {} } })).rejects.toMatchObject({ code: "storage_cap_exceeded", usage: { usedBytes: 980, limitBytes: 1000 } });
+  expect(rpc).toHaveBeenCalledWith("mesh_append_message", {
+    p_message: { ...m, versions: undefined }, p_expected: "v1", p_patch: {}, p_limit: null, p_total_limit: 1000,
   });
 });

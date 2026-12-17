@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { DEFAULT_MAX_KEYS, stepBucket, type RateBucket, type RateMode, type RateRequest, type RateStore } from "./ratelimit.js";
 import { SqliteStore } from "./sqlite-store.js";
-import { inviteUnavailable, sameHash, staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, storageCapExceeded, threadBytes, xUserIdTaken, type WriteOptions } from "./store-shared.js";
+import { inviteUnavailable, normalizeIsoUtc, sameHash, staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, storageCapExceeded, threadBytes, UUID_RE, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 export { SqliteStore };
 export { MESSAGE_OVERHEAD_BYTES, messageBytes, StoreError, THREAD_OVERHEAD_BYTES, threadBytes, type StoreErrorCode, type WriteOptions } from "./store-shared.js";
@@ -415,11 +415,11 @@ export class MemoryStore implements Store {
   async listMessages(threadId: string, limit: number, through?: StoredMessage, before?: MessageCursor) {
     if (limit <= 0) return [];
     const end = through ? this.messages.findIndex((m) => m.id === through.id) + 1 : this.messages.length;
-    return this.messages
+    const rows = this.messages
       .filter((m, i) => i < end && m.thread_id === threadId)
-      .filter((m) => !before || m.created_at < before.created_at || (m.created_at === before.created_at && m.id < before.id))
-      .slice(-limit)
-      .map((m) => clone(m));
+      .filter((m) => !before || m.created_at < before.created_at || (m.created_at === before.created_at && m.id < before.id));
+    if (!through) rows.sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    return rows.slice(-limit).map((m) => clone(m));
   }
 
   private invites = new Map<string, Invite>();
@@ -721,6 +721,17 @@ function nextStamp(previous?: string) {
   return new Date(Math.max(Date.now(), (Date.parse(previous ?? "") || 0) + 1)).toISOString();
 }
 
+function safeFilterIso(raw: string): string {
+  const normalized = normalizeIsoUtc(raw);
+  if (!normalized) throw new Error("Invalid ISO-8601 UTC timestamp for filter.");
+  return normalized;
+}
+
+function safeFilterUuid(raw: string): string {
+  if (!UUID_RE.test(raw)) throw new Error("Invalid UUID for filter.");
+  return raw;
+}
+
 export class SupabaseStore implements Store {
   readonly kind = "supabase" as const;
   constructor(private db: SupabaseClient) {}
@@ -804,14 +815,13 @@ export class SupabaseStore implements Store {
   async insertThread(t: NewThread, opts?: ThreadOptions) {
     if (opts?.proposal) {
       const { id, message, versions } = opts.proposal;
-      if (opts.totalLimitBytes !== undefined) {
-        const total = await this.getTotalStoredBytes();
-        const need = threadBytes(t) + messageBytes(message);
-        if (total + need > opts.totalLimitBytes) throw storageCapExceeded(total, need, opts.totalLimitBytes);
-      }
       const result = must<{ stale_agent?: boolean; used_bytes?: number; total_used_bytes?: number; thread?: Thread }>(
         await this.db.rpc("mesh_create_proposal", {
-          p_thread: { ...t, id }, p_body: message, p_versions: versions, p_limit: opts.limitBytes ?? null,
+          p_thread: { ...t, id },
+          p_body: message,
+          p_versions: versions,
+          p_limit: opts.limitBytes ?? null,
+          ...(opts.totalLimitBytes !== undefined ? { p_total_limit: opts.totalLimitBytes } : {}),
         }),
       );
       if (result.stale_agent) throw staleAgent();
@@ -844,13 +854,13 @@ export class SupabaseStore implements Store {
     let q = this.db.from("mesh_threads").select("*").contains("participants", [xUserId])
       .not("declined_by", "cs", `{${xUserId}}`).not("left_by", "cs", `{${xUserId}}`);
     if (status) q = q.eq("status", status);
-    if (opts?.updatedSince) q = q.gte("updated_at", opts.updatedSince);
+    if (opts?.updatedSince) q = q.gte("updated_at", safeFilterIso(opts.updatedSince));
     if (opts?.cursor) {
-      const { updated_at, id } = opts.cursor;
+      const updated_at = safeFilterIso(opts.cursor.updated_at);
+      const id = safeFilterUuid(opts.cursor.id);
       q = q.or(`updated_at.lt.${updated_at},and(updated_at.eq.${updated_at},id.lt.${id})`);
     }
-    q = q.order("updated_at", { ascending: false });
-    if (opts?.cursor) q = q.order("id", { ascending: false });
+    q = q.order("updated_at", { ascending: false }).order("id", { ascending: false });
     return many<Thread>(await q.limit(limit));
   }
   async getMessageById(threadId: string, sender: string, messageId: string) {
@@ -860,14 +870,13 @@ export class SupabaseStore implements Store {
   }
   async insertMessage(m: NewMessage, opts?: MessageOptions) {
     if (opts?.transition) {
-      if (opts.totalLimitBytes !== undefined) {
-        const total = await this.getTotalStoredBytes();
-        const need = messageBytes(m.message);
-        if (total + need > opts.totalLimitBytes) throw storageCapExceeded(total, need, opts.totalLimitBytes);
-      }
       const result = must<{ conflict?: boolean; stale_agent?: boolean; used_bytes?: number; total_used_bytes?: number; message?: StoredMessage }>(
         await this.db.rpc("mesh_append_message", {
-          p_message: { ...m, versions: opts.transition.versions }, p_expected: opts.transition.expected, p_patch: opts.transition.patch, p_limit: opts.limitBytes ?? null,
+          p_message: { ...m, versions: opts.transition.versions },
+          p_expected: opts.transition.expected,
+          p_patch: opts.transition.patch,
+          p_limit: opts.limitBytes ?? null,
+          ...(opts.totalLimitBytes !== undefined ? { p_total_limit: opts.totalLimitBytes } : {}),
         }),
       );
       if (result.conflict) throw staleThread();
@@ -893,9 +902,12 @@ export class SupabaseStore implements Store {
     if (limit <= 0) return [];
     let q = this.db.from("mesh_messages").select("*").eq("thread_id", threadId);
     if (through) q = q.lte("created_at", through.created_at);
-    if (before) q = q.or(`created_at.lt.${before.created_at},and(created_at.eq.${before.created_at},id.lt.${before.id})`);
-    q = q.order("created_at", { ascending: false });
-    if (before) q = q.order("id", { ascending: false });
+    if (before) {
+      const created_at = safeFilterIso(before.created_at);
+      const id = safeFilterUuid(before.id);
+      q = q.or(`created_at.lt.${created_at},and(created_at.eq.${created_at},id.lt.${id})`);
+    }
+    q = q.order("created_at", { ascending: false }).order("id", { ascending: false });
     return many<StoredMessage>(await q.limit(limit)).reverse();
   }
 
@@ -945,8 +957,7 @@ export class SupabaseStore implements Store {
 
   // ---- persisted ephemeral state ----
   async putVerifyTicket(ticket: VerifyTicket) {
-    check(await this.db.from("mesh_verify_tickets").delete().eq("agent_id", ticket.agent_id));
-    check(await this.db.from("mesh_verify_tickets").upsert(ticket));
+    check(await this.db.from("mesh_verify_tickets").upsert(ticket, { onConflict: "agent_id" }));
   }
   async getVerifyTicket(ticketHash: string) {
     return one<VerifyTicket>(await this.db.from("mesh_verify_tickets").select("*").eq("ticket_hash", ticketHash).maybeSingle());
@@ -1007,19 +1018,19 @@ export class SupabaseStore implements Store {
 
   // ---- pruning & storage cap ----
   async getTotalStoredBytes() {
-    const rows = many<{ stored_bytes?: number | string | null }>(await this.db.from("mesh_agents").select("stored_bytes"));
-    let total = 0;
-    for (const r of rows) total += Number(r.stored_bytes) || 0;
-    return total;
+    const result = must<number | string>(await this.db.rpc("mesh_total_stored_bytes"));
+    return Number(result) || 0;
   }
   async pruneInvites(beforeIso: string) {
+    const safeBefore = safeFilterIso(beforeIso);
     return many<{ id: string }>(
-      await this.db.from("mesh_invites").delete().or(`used_at.lte.${beforeIso},revoked_at.lte.${beforeIso},expires_at.lte.${beforeIso}`).select("id"),
+      await this.db.from("mesh_invites").delete().or(`used_at.lte.${safeBefore},revoked_at.lte.${safeBefore},expires_at.lte.${safeBefore}`).select("id"),
     ).length;
   }
   async pruneClosedThreads(beforeIso: string) {
+    const safeBefore = safeFilterIso(beforeIso);
     return many<{ id: string }>(
-      await this.db.from("mesh_threads").delete().in("status", ["completed", "declined", "canceled"]).lte("updated_at", beforeIso).select("id"),
+      await this.db.from("mesh_threads").delete().in("status", ["completed", "declined", "canceled"]).lte("updated_at", safeBefore).select("id"),
     ).length;
   }
 }

@@ -1,4 +1,5 @@
 // Everything configurable, read once from the environment. See .env.example.
+import { validateSnapshotDir } from "./store-shared.js";
 
 export interface BucketConfig {
   /** Tokens the bucket holds when full (the burst). */
@@ -211,7 +212,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
     throw new Error("X_OAUTH_SCOPES must not include offline.access: the mesh discards X tokens and never needs a refresh token.");
   }
   const totalStorageCapBytes = Math.floor(nonNegNum(env, "MESH_TOTAL_STORAGE_CAP_BYTES", 0));
-  const snapshotDir = (env.MESH_SNAPSHOT_DIR ?? "").trim();
+  if (totalStorageCapBytes > Number.MAX_SAFE_INTEGER) {
+    throw new Error("MESH_TOTAL_STORAGE_CAP_BYTES must be a safe integer");
+  }
+  const rawSnapshotDir = (env.MESH_SNAPSHOT_DIR ?? "").trim();
+  const snapshotDir = rawSnapshotDir ? validateSnapshotDir(rawSnapshotDir) : "";
   const snapshotIntervalMs = Math.floor(nonNegNum(env, "MESH_SNAPSHOT_INTERVAL_MIN", 0) * 60_000);
   const snapshotRetention = Math.max(1, Math.floor(num(env, "MESH_SNAPSHOT_RETENTION", 7)));
   const pruneIntervalMs = Math.floor(nonNegNum(env, "MESH_PRUNE_INTERVAL_MIN", 60) * 60_000);

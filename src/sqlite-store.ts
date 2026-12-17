@@ -7,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { DEFAULT_MAX_KEYS, stepBucket, type RateMode, type RateRequest } from "./ratelimit.js";
 import { participation, threadState, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
-import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, storageCapExceeded, StoreError, THREAD_OVERHEAD_BYTES, xUserIdTaken, type WriteOptions } from "./store-shared.js";
+import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, storageCapExceeded, StoreError, THREAD_OVERHEAD_BYTES, validateSnapshotDir, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 const SCHEMA = `
 create table if not exists mesh_agents (
@@ -132,6 +132,14 @@ create table if not exists mesh_rate_limits (
   primary key (scope, key)
 ) without rowid;
 create index if not exists mesh_rate_limits_expires_idx on mesh_rate_limits (expires_at);
+create index if not exists mesh_rate_limits_scope_expires_idx on mesh_rate_limits (scope, expires_at);
+create index if not exists mesh_rate_limits_scope_updated_idx on mesh_rate_limits (scope, updated_at);
+create index if not exists mesh_threads_updated_id_idx on mesh_threads (updated_at desc, id desc);
+create index if not exists mesh_threads_status_updated_idx on mesh_threads (status, updated_at);
+create index if not exists mesh_messages_thread_created_id_idx on mesh_messages (thread_id, created_at desc, id desc);
+create index if not exists mesh_invites_expires_idx on mesh_invites (expires_at);
+create index if not exists mesh_invites_used_idx on mesh_invites (used_at) where used_at is not null;
+create index if not exists mesh_invites_revoked_idx on mesh_invites (revoked_at) where revoked_at is not null;
 `;
 
 type CountedTable = "mesh_threads" | "mesh_messages";
@@ -672,7 +680,7 @@ export class SqliteStore implements Store {
       where.push("(t.updated_at < ? or (t.updated_at = ? and t.id < ?))");
       params.push(opts.cursor.updated_at, opts.cursor.updated_at, opts.cursor.id);
     }
-    const orderBy = opts?.cursor ? "t.updated_at desc, t.id desc" : "t.updated_at desc, t.rowid desc";
+    const orderBy = "t.updated_at desc, t.id desc";
     params.push(limit);
     const rows = this.all(
       `select t.* from mesh_thread_participants p cross join mesh_threads t on t.id = p.thread_id where ${where.join(" and ")} order by ${orderBy} limit ?`,
@@ -728,7 +736,7 @@ export class SqliteStore implements Store {
       where.push("(created_at < ? or (created_at = ? and id < ?))");
       params.push(before.created_at, before.created_at, before.id);
     }
-    const orderBy = before ? "created_at desc, id desc" : "rowid desc";
+    const orderBy = through ? "rowid desc" : "created_at desc, id desc";
     params.push(n);
     const rows = this.all(`select * from mesh_messages where ${where.join(" and ")} order by ${orderBy} limit ?`, ...params);
     return rows.reverse().map((r) => message(r)!);
@@ -981,26 +989,51 @@ export class SqliteStore implements Store {
       const del = this.db.prepare("delete from mesh_threads where id in (select value from json_each(?))").run(JSON.stringify(ids));
       const sub = this.db.prepare("update mesh_agents set stored_bytes = max(0, stored_bytes - ?) where x_user_id = ?");
       for (const [author, bytes] of freed) sub.run(bytes, author);
-      this.setMarks({ mesh_threads: this.maxRowid("mesh_threads"), mesh_messages: this.maxRowid("mesh_messages") });
+      if (this.marks() !== null) {
+        this.setMarks({ mesh_threads: this.maxRowid("mesh_threads"), mesh_messages: this.maxRowid("mesh_messages") });
+      }
       return Number(del.changes);
     });
   }
 
   /**
    * Creates a consistent standalone SQLite snapshot using `VACUUM INTO`, with mode 0600,
-   * inside `dir` (created with mode 0700). Optionally prunes older snapshots beyond `retention`.
+   * inside `dir` (validated, non-symlink, mode 0700). Scrubs ephemeral OAuth PKCE verifiers and
+   * verification tickets from the snapshot before publishing, and prunes older snapshots beyond `retention`.
    */
   snapshot(dir: string, retention = 7, now = Date.now()): { path: string; filename: string; bytes: number; pruned: number; created_at: string } {
-    const resolvedDir = resolve(dir);
+    const resolvedDir = validateSnapshotDir(dir);
+    if (this.path !== ":memory:" && resolvedDir === this.path) {
+      throw new Error("Snapshot directory must not be the database file.");
+    }
+    const existing = lstatSync(resolvedDir, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory()) {
+      throw new Error("Unsafe snapshot directory.");
+    }
     mkdirSync(resolvedDir, { recursive: true, mode: 0o700 });
+    const dirFd = openSync(resolvedDir, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_DIRECTORY);
+    try {
+      fchmodSync(dirFd, 0o700);
+    } finally {
+      closeSync(dirFd);
+    }
     const createdAt = new Date(now).toISOString();
     const stamp = createdAt.replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-    const suffix = randomBytes(4).toString("hex");
+    const suffix = randomBytes(6).toString("hex");
     const filename = `mesh-snapshot-${stamp}-${suffix}.db`;
     const tmpPath = join(resolvedDir, `.tmp-${filename}`);
     const finalPath = join(resolvedDir, filename);
     try {
       this.run(() => this.db.prepare("vacuum into ?").run(tmpPath));
+      secureFile(tmpPath, false);
+      // Remove ephemeral OAuth PKCE code verifiers and pending verification tickets from backup files.
+      const { DatabaseSync } = loadSqlite();
+      const snapDb = new DatabaseSync(tmpPath);
+      try {
+        snapDb.exec("pragma journal_mode = DELETE; pragma secure_delete = ON; delete from mesh_oauth_states; delete from mesh_verify_tickets; vacuum;");
+      } finally {
+        snapDb.close();
+      }
       secureFile(tmpPath, false);
       renameSync(tmpPath, finalPath);
     } catch (e) {
@@ -1013,14 +1046,17 @@ export class SqliteStore implements Store {
     }
     const bytes = statSync(finalPath).size;
     let pruned = 0;
-    const keep = Math.max(1, Math.floor(retention));
+    const keep = Number.isFinite(retention) ? Math.max(1, Math.floor(retention)) : 7;
     const files = readdirSync(resolvedDir)
       .filter((f) => /^mesh-snapshot-\d{8}T\d{6}Z-[0-9a-f]+\.db$/.test(f))
       .sort()
       .reverse();
     for (const old of files.slice(keep)) {
+      const oldPath = join(resolvedDir, old);
       try {
-        unlinkSync(join(resolvedDir, old));
+        const st = lstatSync(oldPath, { throwIfNoEntry: false });
+        if (!st || !st.isFile()) continue;
+        unlinkSync(oldPath);
         pruned++;
       } catch {
         /* ignore */
