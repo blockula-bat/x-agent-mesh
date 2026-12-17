@@ -219,7 +219,7 @@ describe("GET /auth/x/login", () => {
     expect(l.location).not.toContain(pending.verifier);
 
     // The cookie binds this browser to the state; only its hash is kept.
-    expect(l.setCookie).toMatch(/^xam_oauth=[A-Za-z0-9_-]{43}; Path=\/auth\/x; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
+    expect(l.setCookie).toMatch(/^__Host-xam_oauth=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/);
     expect(pending.cookieHash).toBe(createHash("sha256").update(l.cookie.split("=")[1]!).digest("hex"));
     expect(l.res.headers.get("cache-control")).toBe("no-store");
   });
@@ -270,7 +270,7 @@ describe("GET /auth/x/callback", () => {
     expect(c.res.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(c.res.headers.get("cache-control")).toBe("no-store");
     expect(c.res.headers.get("content-security-policy")).toContain("default-src 'none'");
-    expect(c.res.headers.get("set-cookie")).toContain("xam_oauth=; Path=/auth/x; Max-Age=0"); // cleared
+    expect(c.res.headers.get("set-cookie")).toContain("__Host-xam_oauth=; Path=/; Max-Age=0"); // cleared
 
     expect(x.calls.map((k) => k.url)).toEqual(["https://api.x.com/2/oauth2/token", "https://api.x.com/2/users/me"]);
     const [tokenCall, meCall] = x.calls as [XCall, XCall];
@@ -329,7 +329,7 @@ describe("GET /auth/x/callback", () => {
     const victim = await login(s.local(a.verifyUrl));
     const other = await login(`${s.base}/auth/x/login`);
     const state = victim.authorize!.searchParams.get("state")!;
-    for (const cookie of [undefined, "xam_oauth=", `xam_oauth=${"A".repeat(43)}`, other.cookie, "unrelated=1"]) {
+    for (const cookie of [undefined, "__Host-xam_oauth=", `__Host-xam_oauth=${"A".repeat(43)}`, other.cookie, "unrelated=1"]) {
       const c = await callback(s.base, { code: "c", state }, cookie);
       expect(c.status, String(cookie)).toBe(400);
       expect(c.html).toContain("not started in this browser");

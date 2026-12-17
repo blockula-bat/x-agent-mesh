@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleA2A } from "../src/a2a.js";
 import { testConfig } from "../src/config.js";
 import { Mesh, type CallContext } from "../src/mesh.js";
@@ -20,6 +20,58 @@ async function group(kind: string, ids = ["2", "3"]) {
 }
 
 describe.each(["memory", "sqlite"])("group participation (%s)", (kind) => {
+  it("does not deliver a payment draft to a payee who left during the write", async () => {
+    const { mesh, store, id, alice, bob, carol, vote } = await group(kind);
+    await vote(bob.ctx, true);
+    await vote(carol.ctx, true);
+    const insert = store.insertMessage.bind(store);
+    vi.spyOn(store, "insertMessage").mockImplementationOnce(async (m, opts) => {
+      await mesh.leave(await mesh.auth(bob.ctx), id);
+      return insert(m, opts);
+    });
+    await expect(mesh.proposePayment(await mesh.auth(alice.ctx), id, {
+      toHandle: "bob", currency: "USD", amount: 1, memo: "test",
+    })).rejects.toMatchObject({ code: "forbidden" });
+    expect((await store.listMessages(id, 10)).map((m) => m.kind)).toEqual(["proposal", "accept", "accept"]);
+  });
+
+  it("withholds history if an in-flight read races a departure and a later post", async () => {
+    const { mesh, store, id, alice, bob, carol, vote } = await group(kind);
+    await vote(bob.ctx, true);
+    await vote(carol.ctx, true);
+    const reader = await mesh.auth(bob.ctx);
+    const list = store.listMessages.bind(store);
+    vi.spyOn(store, "listMessages").mockImplementationOnce(async (threadId, limit) => {
+      await mesh.leave(reader, id);
+      await mesh.post(await mesh.auth(alice.ctx), id, { text: "after departure" });
+      return list(threadId, limit);
+    });
+    await expect(mesh.messages(reader, id)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("isolates reclaimed accounts from past membership, cached mutuals and decline receipts", async () => {
+    const { mesh, store, id, alice, bob, carol, vote } = await group(kind);
+    const b = await mesh.auth(bob.ctx);
+    const a = await mesh.auth(alice.ctx);
+    await vote(carol.ctx, true);
+    await mesh.listMutuals(b, ["1"], ["1"]);
+    const closed = await mesh.propose(b, "private", ["1"]);
+    await mesh.cancel(b, closed.id);
+    const declined = await mesh.propose(a, "private", ["2"]);
+    await mesh.respond(b, declined.id, false, "receipt");
+    for (let i = 0; i < 101; i++) {
+      await store.insertThread({ goal: "older", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "active" });
+    }
+    const next = new Mesh(store, mesh.cfg, () => Date.now() + 2 * 86400000);
+    const { agent, reclaimed } = await next.register({ ip: "new" }, { x_user_id: "2", x_handle: "new" });
+    expect(reclaimed).toBe(true);
+    expect(await mesh.threads(agent)).toEqual([]);
+    for (const tid of [id, closed.id, declined.id]) await expect(mesh.messages(agent, tid)).rejects.toMatchObject({ code: "not_found" });
+    await expect(mesh.respond(agent, declined.id, false, "receipt")).rejects.toMatchObject({ code: "not_found" });
+    await expect(mesh.propose(agent, "new", ["1"])).rejects.toMatchObject({ code: "forbidden" });
+    expect(await store.getThread(id)).toMatchObject({ status: "active", left_by: ["2"] });
+    expect(await store.getThread(closed.id)).toMatchObject({ status: "canceled" });
+  });
   it("keeps a declined proposal pending for the others and closes after the last departure", async () => {
     const { mesh, id, alice, bob, carol, vote, leave, rpc } = await group(kind);
     expect((await vote(alice.ctx, false)).body.error).toBe("conflict");

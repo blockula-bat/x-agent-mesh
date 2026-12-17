@@ -80,6 +80,14 @@ describe("verification consent", () => {
     expect(html).not.toContain(new URL(url).searchParams.get("ticket")!);
     expect(pendingOf(s.mesh).size).toBe(0);
     const confirm = /name="confirm" value="([^"]+)"/.exec(html)![1]!;
+    const setCookie = res.headers.get("set-cookie")!;
+    expect(setCookie).toMatch(/^__Host-xam_confirm=.+; Path=\/; Max-Age=900; HttpOnly; SameSite=Strict; Secure$/);
+    const cookie = setCookie.split(";")[0]!;
+    const submit = (headers: Record<string, string>) => realFetch(url, {
+      method: "POST", redirect: "manual", headers, body: new URLSearchParams({ confirm }),
+    });
+    expect((await submit({ Cookie: cookie.replace("__Host-", "") })).status).toBe(403);
+    expect((await submit({ Cookie: cookie, "Sec-Fetch-Site": "same-site" })).status).toBe(403);
     const forged = await realFetch(url, { method: "POST", redirect: "manual", body: new URLSearchParams({ confirm }) });
     expect(forged.status).toBe(403);
     expect(pendingOf(s.mesh).size).toBe(0);
@@ -160,13 +168,13 @@ describe("state, PKCE and the browser cookie", () => {
     const wrong = [
       attacker.cookie, // the attacker's own cookie with the victim's state (and the reverse, below)
       whoami.cookie,
-      `xam_oauth=${victim.state}`, // the state is not the cookie
-      `xam_oauth=${createHash("sha256").update(victim.cookie.split("=")[1]!).digest("hex")}`, // nor is the stored hash
-      `xam_oauth=${victim.cookie.split("=")[1]!.slice(0, -1)}`,
-      `xam_oauth=${victim.cookie.split("=")[1]!}x`,
+      `__Host-xam_oauth=${victim.state}`, // the state is not the cookie
+      `__Host-xam_oauth=${createHash("sha256").update(victim.cookie.split("=")[1]!).digest("hex")}`, // nor is the stored hash
+      `__Host-xam_oauth=${victim.cookie.split("=")[1]!.slice(0, -1)}`,
+      `__Host-xam_oauth=${victim.cookie.split("=")[1]!}x`,
       `XAM_OAUTH=${victim.cookie.split("=")[1]!}`, // cookie names are case-sensitive
-      `xam_oauth=wrong; ${victim.cookie}`, // the first cookie of that name counts
-      `xam_oauth2=${victim.cookie.split("=")[1]!}`,
+      `__Host-xam_oauth=wrong; ${victim.cookie}`, // the first cookie of that name counts
+      `__Host-xam_oauth2=${victim.cookie.split("=")[1]!}`,
       "",
     ];
     for (const cookie of wrong) {
@@ -480,19 +488,19 @@ describe("redirects, cookies and headers", () => {
     }
   });
 
-  it("sets a short-lived, HttpOnly, SameSite=Lax, Secure cookie scoped to /auth/x, and clears it when the sign-in ends", async () => {
+  it("sets a short-lived, HttpOnly, SameSite=Lax, Secure host-only cookie, and clears it when the sign-in ends", async () => {
     const s = await setup();
     const a = await registered(s.mesh);
     const b = await registered(s.mesh, "2", "bob");
     const attrs = (setCookie: string) => setCookie.split(";").slice(1).map((p) => p.trim()).sort();
     const l = await s.start(a.verifyUrl);
-    expect(attrs(l.setCookie)).toEqual(["HttpOnly", `Max-Age=${STATE_TTL_MS / 1000}`, "Path=/auth/x", "SameSite=Lax", "Secure"]);
+    expect(attrs(l.setCookie)).toEqual(["HttpOnly", `Max-Age=${STATE_TTL_MS / 1000}`, "Path=/", "SameSite=Lax", "Secure"]);
     expect(l.setCookie).not.toMatch(/Domain=/i); // host-only
     expect(l.res.headers.get("referrer-policy")).toBe("no-referrer"); // the ticket in the URL is not sent on to X
     expect(l.res.headers.get("cache-control")).toBe("no-store");
     expect(l.res.headers.get("strict-transport-security")).toBe("max-age=31536000");
 
-    const cleared = "xam_oauth=; Path=/auth/x; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+    const cleared = "__Host-xam_oauth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
     const ok = await s.finish({ code: "c", state: l.state }, l.cookie);
     expect(ok.res.headers.get("set-cookie")).toBe(cleared);
     // Wrong account (403) and who-am-I (200) end the sign-in too.
@@ -523,7 +531,7 @@ describe("redirects, cookies and headers", () => {
     const ticket = new URL(a.verifyUrl).searchParams.get("ticket")!;
     const l = await s.start(a.verifyUrl);
     const pages = [
-      await s.finish({ code: "c", state: l.state }, "xam_oauth=wrong"),
+      await s.finish({ code: "c", state: l.state }, "__Host-xam_oauth=wrong"),
       await s.finish({ code: "c", state: "unknown" }, l.cookie),
       await s.finish({ code: "c", state: l.state }, l.cookie),
       await s.finish({ code: "c", state: l.state }, l.cookie),

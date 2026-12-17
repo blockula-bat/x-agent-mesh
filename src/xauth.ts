@@ -37,8 +37,6 @@ export const STATE_TTL_MS = 10 * 60_000;
 const MAX_TICKETS = 10_000;
 const MAX_PENDING = 2_000;
 const FETCH_TIMEOUT_MS = 10_000;
-const COOKIE = "xam_oauth";
-const COOKIE_PATH = "/auth/x";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const token = () => randomBytes(32).toString("base64url"); // 43 characters, 256 bits
@@ -149,17 +147,16 @@ export class XAuth {
     const ticket = this.tickets.get(hash);
     if (!ticket || this.now() > ticket.expires) return invalidLink();
     const nonce = token();
-    const secure = this.cfg.publicUrl.startsWith("https://") ? "; Secure" : "";
     return page(200, "Warning — only continue if this link came from your own agent", [
       "Signing in verifies this agent as yours. If someone else sent you this link or you do not recognize the agent ID, close this page.",
       `Agent ID: ${ticket.agentId}`,
       `Agent name (self-reported): ${ticket.name ?? "(unnamed)"}`,
       `X account: @${ticket.handle} (X user id ${ticket.xUserId})`,
-    ], { "Set-Cookie": `xam_confirm=${nonce}; Path=${COOKIE_PATH}; Max-Age=900; HttpOnly; SameSite=Strict${secure}` }, sha256(nonce + hash));
+    ], { "Set-Cookie": this.cookie(nonce, TICKET_TTL_MS / 1000, "confirm") }, sha256(nonce + hash));
   }
 
   confirm(query: URLSearchParams, ip: string, cookie: string | undefined, proof: string | null): AuthResponse {
-    const nonce = readCookie(cookie, "xam_confirm");
+    const nonce = readCookie(cookie, this.cookieName("confirm"));
     if (!nonce || !proof || !/^[a-f0-9]{64}$/.test(proof) || !sameHex(proof, sha256(nonce + sha256(query.get("ticket") ?? "")))) {
       return page(403, "Confirmation required", ["Open the link from your own agent and confirm in this browser."]);
     }
@@ -234,7 +231,7 @@ export class XAuth {
     } catch (e) {
       if (e instanceof AuthFailure) return page(e.status, "X sign-in did not complete", [e.message, "Nothing was changed."]);
       // Never the error's own text: it could quote a provider response.
-      console.error(`[x-agent-mesh] X OAuth callback failed: ${e instanceof Error ? e.name : "error"}`);
+      console.error(`[x-agent-mesh] X OAuth callback failed: ${e instanceof Error && e.name === "TimeoutError" ? "TimeoutError" : "error"}`);
       return page(502, "X sign-in did not complete", ["Could not reach X, or X answered unexpectedly. Try again in a minute.", "Nothing was changed."]);
     }
   }
@@ -249,7 +246,7 @@ export class XAuth {
       if (p) this.pending.delete(stateHash);
       throw new AuthFailure(400, `This sign-in is unknown or has expired (it must be completed within 10 minutes). ${restart}`);
     }
-    const nonce = readCookie(cookieHeader, COOKIE);
+    const nonce = readCookie(cookieHeader, this.cookieName("oauth"));
     if (!nonce || !sameHex(sha256(nonce), p.cookieHash)) {
       // Not this browser's sign-in (login CSRF), or cookies are blocked. The state stays valid for its own browser.
       throw new AuthFailure(400, `This sign-in was not started in this browser, or cookies are blocked. ${restart}`);
@@ -296,6 +293,7 @@ export class XAuth {
     if (renamed) {
       const holder = await this.store.getAgentByHandle(me.username);
       if (holder && holder.x_user_id !== agent.x_user_id) return handleHeld();
+      if (!this.tickets.has(p.bound.ticketHash)) return invalidLink();
     }
     try {
       await this.store.updateAgent(agent.x_user_id, { x_verified: true, ...(renamed ? { x_handle: me.username } : {}) }, agent.updated_at);
@@ -364,9 +362,15 @@ export class XAuth {
     return page(status, title, lines, { "Set-Cookie": this.cookie("", 0) });
   }
 
-  private cookie(value: string, maxAgeSeconds: number): string {
-    const secure = this.cfg.publicUrl.startsWith("https://") ? "; Secure" : "";
-    return `${COOKIE}=${value}; Path=${COOKIE_PATH}; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax${secure}`;
+  // __Host- prevents sibling sites from planting a parent-domain cookie to bypass consent.
+  private cookieName(kind: "confirm" | "oauth") {
+    return (new URL(this.cfg.publicUrl).protocol === "https:" ? "__Host-" : "") + "xam_" + kind;
+  }
+
+  private cookie(value: string, maxAgeSeconds: number, kind: "confirm" | "oauth" = "oauth"): string {
+    const name = this.cookieName(kind);
+    const secure = name.startsWith("__Host-");
+    return `${name}=${value}; Path=${secure ? "/" : "/auth/x"}; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=${kind === "confirm" ? "Strict" : "Lax"}${secure ? "; Secure" : ""}`;
   }
 }
 

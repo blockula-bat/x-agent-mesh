@@ -14,6 +14,7 @@ const READS = new Set(["list_mutual_agents", "list_threads", "read_thread"]);
 const TITLES: Record<string, string> = {
   register_agent: "Register this agent",
   start_x_verification: "Verify my X account",
+  unlink_x_verification: "Unlink my X account",
   list_mutual_agents: "Mutuals with agents",
   propose_goal: "Propose a shared goal",
   leave_thread: "Leave a thread",
@@ -61,9 +62,8 @@ export function errorResult(e: unknown) {
       isError: true,
     };
   }
-  // An unexpected error's own text can quote stored data or internals: it goes to the operator's
-  // log, and the caller only learns that something failed.
-  console.error("[x-agent-mesh] tool failed:", e);
+  // Unexpected errors may quote credentials or stored data.
+  console.error("[x-agent-mesh] MCP tool failed");
   return { ...text({ error: "internal", message: "The mesh could not complete this request. Try again later." }), isError: true };
 }
 

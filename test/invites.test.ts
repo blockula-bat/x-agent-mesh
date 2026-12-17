@@ -2,7 +2,7 @@ import type { AddressInfo } from "node:net";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpServer } from "../src/http.js";
 import { sha256, UNVERIFIED_HOLD_MS } from "../src/mesh.js";
 import { MemoryStore, SqliteStore } from "../src/store.js";
@@ -25,6 +25,54 @@ async function mint(mesh: Mesh, body: Record<string, unknown> = {}) {
 }
 
 describe("single-use invites", () => {
+  it.each(["memory", "sqlite"])("a lost response cannot reopen a committed invite (%s)", async (kind) => {
+    const store = kind === "sqlite" ? new SqliteStore(":memory:") : new MemoryStore();
+    const mesh = new Mesh(store, testConfig({ adminToken: OP }));
+    const inviteToken = (await mint(mesh)).invite_token;
+    const insert = store.insertAgent.bind(store);
+    vi.spyOn(store, "insertAgent").mockImplementationOnce(async (...args) => {
+      await insert(...args);
+      throw new Error("response lost after commit");
+    });
+    await expect(mesh.register({ ip: "a" }, reg("1", "a"), { inviteToken })).rejects.toThrow("response lost");
+    expect(await store.getAgentByXUserId("1")).toBeTruthy();
+    await expect(mesh.register({ ip: "b" }, reg("2", "b"), { inviteToken })).rejects.toThrow(/already used/);
+    if (store instanceof SqliteStore) store.close();
+  });
+
+  it.each(["memory", "sqlite"])("a racing rotation cannot retire another agent or consume an invite (%s)", async (kind) => {
+    const c = clock();
+    const store = kind === "sqlite" ? new SqliteStore(":memory:") : new MemoryStore();
+    const mesh = new Mesh(store, testConfig({ adminToken: OP }), c.now);
+    const enroll = async (id: string) => mesh.register({ ip: id }, reg(id, "u" + id), { inviteToken: (await mint(mesh)).invite_token });
+    const holder = await enroll("1");
+    const target = await enroll("2");
+    c.advance(2 * DAY);
+    const inviteToken = (await mint(mesh)).invite_token;
+    const get = store.getAgentByHandle.bind(store);
+    vi.spyOn(store, "getAgentByHandle").mockImplementationOnce(async (handle) => {
+      const other = new Mesh(store, mesh.cfg, c.now);
+      await other.register({ ip: "2", apiKey: target.apiKey }, reg("2", "u2"));
+      return get(handle);
+    });
+    await expect(mesh.register({ ip: "3" }, reg("2", "u1"), { inviteToken })).rejects.toMatchObject({ code: "forbidden" });
+    expect(await store.getAgentByHandle("u1")).toEqual(holder.agent);
+    expect((await store.getInviteByHash(sha256(inviteToken)))?.used_at).toBeNull();
+    if (store instanceof SqliteStore) store.close();
+  });
+
+  it.each(["memory", "sqlite"])("only one of two independent meshes can claim an invite (%s)", async (kind) => {
+    const store = kind === "sqlite" ? new SqliteStore(":memory:") : new MemoryStore();
+    const cfg = testConfig({ adminToken: OP });
+    const mesh = new Mesh(store, cfg);
+    const inviteToken = (await mint(mesh)).invite_token;
+    const results = await Promise.allSettled([mesh, new Mesh(store, cfg)].map((m, i) =>
+      m.register({ ip: "ip" + i }, reg(String(i), "a" + i), { inviteToken })));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(await store.listAgents(5, 0)).toHaveLength(1);
+    if (store instanceof SqliteStore) store.close();
+  });
+
   it("operator mints a 32+ byte token, stored only as a hash, default expiry 7 days", async () => {
     const c = clock();
     const mesh = newMesh({ adminToken: OP }, c.now);
@@ -184,9 +232,14 @@ describe("admin HTTP routes", () => {
     expect(minted.status).toBe(201);
     const m = (await minted.json()) as { invite_token: string; invite: { id: string } };
     expect(m.invite_token).toMatch(/^xmi_/);
-    const bearer = await fetch(base + "/admin/invites", { headers: { Authorization: "Bearer " + OP } });
-    expect(bearer.status).toBe(200);
-    const list = (await bearer.json()) as { invites: { id: string; note: string }[] };
+    for (const [method, path] of [["GET", ""], ["POST", ""], ["POST", "/" + m.invite.id + "/revoke"]] as const) {
+      const bearer = await fetch(base + "/admin/invites" + path, { method, headers: { Authorization: "Bearer " + OP } });
+      expect(bearer.status).toBe(401);
+    }
+    const listed = await fetch(base + "/admin/invites", { headers: { "X-Mesh-Admin-Token": OP } });
+    expect(listed.status).toBe(200);
+    const list = (await listed.json()) as { invites: { id: string; note: string }[] };
+    expect(list.invites).toHaveLength(1);
     expect(list.invites[0]).toMatchObject({ id: m.invite.id, note: "donnie" });
     expect(JSON.stringify(list)).not.toContain(m.invite_token);
     const bad = await fetch(base + "/admin/invites", { method: "POST", headers: { "X-Mesh-Admin-Token": OP }, body: "{not json" });
@@ -239,6 +292,9 @@ describe("unverified registrations do not block the real owner forever", () => {
     expect(owner.isError).toBe(false);
     expect((await mesh.store.getAgentByHandle("darkoh"))?.x_user_id).toBe("42");
     expect(await mesh.store.getAgentByKeyHash(sha256(squatter.body.api_key))).toBeNull();
+    const ctx = { ip: "op", adminToken: OP };
+    await expect(mesh.manageAgent(ctx, "999", "unlink-x", {})).rejects.toMatchObject({ code: "conflict" });
+    await expect(mesh.manageAgent(ctx, "999", "rotate-key", {})).rejects.toMatchObject({ code: "conflict" });
   });
 
   it("a handle held by a verified agent of another x_user_id stays taken", async () => {

@@ -84,7 +84,7 @@ describe("client address (MESH_TRUST_PROXY)", () => {
   it("never uses header text that is not an IP address as a limiter key", async () => {
     const mesh = newMesh({ trustProxy: "fly" });
     const base = await serve(mesh);
-    const junk = ["not-an-ip", "x".repeat(4000), "1.2.3.4:5678", "1.1.1.1, 2.2.2.2", "' or 1=1 --", "<script>alert(1)</script>"];
+    const junk = ["not-an-ip", "x".repeat(4000), "1.2.3.4:5678", "1.2.3.4%junk", "fe80::1%zone", "1.1.1.1, 2.2.2.2", "' or 1=1 --", "<script>alert(1)</script>"];
     for (const [i, value] of junk.entries()) {
       expect((await registerFrom(base, String(100 + i), { "Fly-Client-IP": value, "X-Forwarded-For": value })).isError, value.slice(0, 20)).toBe(false);
     }
@@ -166,6 +166,15 @@ it("limits health checks by client IP independently of the main budget", async (
 });
 
 describe("request bodies", () => {
+  it("rejects ambiguous duplicate MCP Content-Type headers before decoding JSON", async () => {
+    const base = await serve(newMesh());
+    const reply = await rawRequest(base, [
+      "POST /mcp HTTP/1.1", "Host: localhost", "Content-Type: application/json", "Content-Type: text/plain",
+      "Connection: close", "Content-Length: 1", "", "{",
+    ].join("\r\n"));
+    expect(reply).toMatch(/^HTTP\/1\.1 415/);
+  });
+
   it("requires application/json on MCP before parsing the body", async () => {
     const base = await serve(newMesh());
     for (const type of [undefined, "", "text/plain", "application/other+json", "application/jsonx"]) {
@@ -374,7 +383,7 @@ describe("unexpected failures", () => {
     }
   }
 
-  it("tell the caller only that something failed, on every surface; the detail goes to the log", async () => {
+  it("keeps unexpected errors out of responses and logs on every surface", async () => {
     const store = new BrokenStore();
     const mesh = new Mesh(store, testConfig());
     const a = await register(mesh, "1", "alice");
@@ -398,10 +407,9 @@ describe("unexpected failures", () => {
 
     const everything = JSON.stringify([viaTool.body, viaRegister.body, viaA2a, cardText]);
     for (const leak of ["SQLITE", "/data/mesh.db", "deadbeef", "secret-internal-detail", "at ", ".ts:"]) expect(everything, leak).not.toContain(leak);
-    // The operator still sees it.
-    expect(JSON.stringify(errors.mock.calls.map((c: unknown[]) => c.map(String)))).toContain("secret-internal-detail");
-    // And never the caller's key.
-    expect(JSON.stringify(errors.mock.calls.map((c: unknown[]) => c.map(String)))).not.toContain(a.key);
+    expect(errors.mock.calls).toHaveLength(4);
+    const logged = JSON.stringify(errors.mock.calls.map((c: unknown[]) => c.map(String)));
+    for (const leak of ["deadbeef", "secret-internal-detail", a.key]) expect(logged).not.toContain(leak);
   });
 
   it("a2a proposals with odd shapes are refused as invalid params, never as internal errors", async () => {

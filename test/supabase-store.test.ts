@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createStore, MemoryStore, SupabaseStore } from "../src/store.js";
 
 /** A stand-in for supabase-js's query builder: records every call, resolves to the next queued result. */
@@ -29,6 +29,18 @@ function mockClient(results: { data: unknown; error: { message: string } | null 
 const ok = (data: unknown) => ({ data, error: null });
 
 describe("SupabaseStore (mocked client)", () => {
+  it("logs only a database error code even if the provider echoes credentials", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const error = { code: "22023", message: "query contained sensitive-text" };
+      const { db } = mockClient([{ data: null, error }]);
+      await expect(new SupabaseStore(db).getThread("t")).rejects.toThrow(/database/);
+      expect(log.mock.calls).toEqual([["[x-agent-mesh] supabase error: 22023"]]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("looks agents up by key hash and by handle (escaping LIKE wildcards)", async () => {
     const { db, queries } = mockClient([ok({ id: "a", x_user_id: "1" }), ok([{ x_handle: "jackXd" }, { x_handle: "Jack_D" }])]);
     const store = new SupabaseStore(db);
@@ -135,4 +147,32 @@ it("uses the service-only transactional RPC for conditional Supabase messages", 
   } };
   const s = new SupabaseStore(db as unknown as SupabaseClient);
   await expect(s.insertMessage(m, { limitBytes: 500, transition: { expected: "version", patch: { status: "completed" } } })).rejects.toMatchObject({ code: "stale_thread" });
+});
+
+it("uses one guarded Supabase registration call with no compensating invite release", async () => {
+  const rpc = vi.fn().mockResolvedValueOnce(ok({ error: "invite_unavailable" }))
+    .mockResolvedValueOnce(ok({ error: "stale_agent" })).mockResolvedValueOnce(ok({ agent: { id: "new" } }));
+  const store = new SupabaseStore({ rpc } as unknown as SupabaseClient);
+  const a = { x_user_id: "1", x_handle: "alice", owner_opt_in: true, agent_card_url: null, display_name: null, opted_in_at: null, api_key_hash: "hash" };
+  const guard = { invite: { id: "invite", at: "now" }, retire: { x_user_id: "2", updated_at: "before" } };
+  await expect(store.insertAgent(a, guard)).rejects.toMatchObject({ code: "invite_unavailable" });
+  await expect(store.reclaimAgent("1", a, "version", guard)).rejects.toMatchObject({ code: "stale_agent" });
+  expect(await store.updateAgent("1", { x_handle: "alice" }, "version", {})).toEqual({ id: "new" });
+  expect(rpc.mock.calls).toEqual([
+    ["mesh_register", { p_mode: "create", p_agent: a, p_expected: null, p_guard: guard }],
+    ["mesh_register", { p_mode: "reclaim", p_agent: a, p_expected: "version", p_guard: guard }],
+    ["mesh_register", { p_mode: "rotate", p_agent: { x_user_id: "1", x_handle: "alice" }, p_expected: "version", p_guard: {} }],
+  ]);
+});
+
+it("checks the complete Supabase proposal quota and registration versions in one call", async () => {
+  const rpc = vi.fn().mockResolvedValueOnce(ok({ used_bytes: 25 })).mockResolvedValueOnce(ok({ stale_agent: true }));
+  const store = new SupabaseStore({ rpc } as unknown as SupabaseClient);
+  const t = { goal: "hello", proposer_x_user_id: "1", participants: ["1", "2"], accepted_by: ["1"], status: "proposed" as const };
+  const proposal = { id: "thread", message: { messageId: "first" }, versions: { "1": "s", "2": "r" } };
+  await expect(store.insertThread(t, { proposal, limitBytes: 600 })).rejects.toMatchObject({ code: "quota_exceeded", usage: { usedBytes: 25 } });
+  expect(rpc).toHaveBeenCalledWith("mesh_create_proposal", {
+    p_thread: { ...t, id: "thread" }, p_body: proposal.message, p_versions: proposal.versions, p_limit: 600,
+  });
+  await expect(store.insertThread(t, { proposal })).rejects.toMatchObject({ code: "stale_agent" });
 });

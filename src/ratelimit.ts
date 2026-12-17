@@ -50,6 +50,12 @@ export class RateLimiter {
     return Math.max(1, Math.ceil((need - b.tokens) / this.cfg.refillPerSec));
   }
 
+  /** Return a reservation when another writer already paid for this delivery. */
+  refund(key: string, cost: number) {
+    const b = this.buckets.get(key.slice(0, MAX_KEY_LENGTH));
+    if (b) b.tokens = Math.min(this.cfg.capacity, b.tokens + Math.max(0, cost));
+  }
+
   /**
    * What `take(key, cost)` would answer right now, without taking anything or remembering the key.
    * For a charge against two buckets at once: look at both, then take from both or from neither.

@@ -1,4 +1,4 @@
-import { chmodSync, statSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, statSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -11,6 +11,16 @@ const tmp = mkdtempSync(join(tmpdir(), "x-agent-mesh-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 let files = 0;
 const tmpFile = () => join(tmp, `mesh-${++files}.db`);
+
+it.each(["", "-wal", "-shm", "-journal"])("refuses a linked SQLite file (%s) without changing its target", (suffix) => {
+  const path = tmpFile();
+  const target = tmpFile();
+  writeFileSync(target, "");
+  chmodSync(target, 0o644);
+  symlinkSync(target, path + suffix);
+  expect(() => new SqliteStore(path)).toThrow(/Unsafe SQLite/);
+  expect(statSync(target).mode & 0o777).toBe(0o644);
+});
 
 it("restricts the database, WAL and shared memory on creation and reopen", () => {
   const path = tmpFile();

@@ -63,6 +63,17 @@ describe("plugin files", () => {
     expect(sql).toMatch(/revoke all on public\.mesh_invites from anon, authenticated;/i);
   });
 
+  it("hardens existing installations too, including the audit sequence and new RPCs", () => {
+    const sql = read("supabase/migrations/20261217000300_mesh_registration_access.sql").replace(/--.*$/gm, "");
+    for (const t of ["mesh_agents", "mesh_threads", "mesh_messages", "mesh_invites", "mesh_admin_audit", "mesh_admin_audit_id_seq"]) {
+      expect(sql).toMatch(new RegExp(`revoke all on [^;]*public\\.${t}\\b[^;]* from public, anon, authenticated;`, "i"));
+    }
+    for (const fn of ["mesh_register", "mesh_create_proposal", "mesh_leave_on_reclaim", "mesh_append_message"]) {
+      expect(sql).toMatch(new RegExp(`revoke all on function public\\.${fn}\\([^)]*\\) from public, anon, authenticated;`, "i"));
+      if (fn !== "mesh_leave_on_reclaim") expect(sql).toMatch(new RegExp(`grant execute on function public\\.${fn}\\([^)]*\\) to service_role;`, "i"));
+    }
+  });
+
   it("restricts admin records and the atomic message function to the service role", () => {
     const admin = read("supabase/migrations/20261217000000_mesh_admin.sql").replace(/--.*$/gm, "");
     expect(admin).toMatch(/alter table public\.mesh_admin_audit enable row level security;/i);

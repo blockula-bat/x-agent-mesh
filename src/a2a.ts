@@ -231,7 +231,11 @@ async function send(mesh: Mesh, self: Agent, params: unknown) {
     if (!textOf) throw new RpcError(RPC.invalidParams, "Invalid params", "a proposal needs a text part: the goal");
     if (textOf.length > LIMITS.goal) throw new RpcError(RPC.invalidParams, "Invalid params", `a goal is at most ${LIMITS.goal} characters`);
     const t = await mesh.propose(self, textOf, parse(recipients, to), undefined, undefined, m.messageId);
-    return history(mesh, self, t.id, historyLength);
+    // A concurrent acceptance may already have changed the thread. Return just the proposal.
+    if (historyLength === 0) return toTask(t, []);
+    const first = await mesh.store.getMessageById(t.id, self.x_user_id, m.messageId);
+    if (!first) throw new Error("Missing proposal message.");
+    return toTask(t, [first]);
   }
 
   if (typeof md.accept !== "boolean") {
@@ -325,7 +329,7 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
           return failure(id, RPC.quotaExceeded, "Storage quota exceeded", { detail: e.message, ...(e.details ?? {}) });
       }
     }
-    console.error("[x-agent-mesh] a2a internal error:", e);
+    console.error("[x-agent-mesh] A2A request failed");
     return failure(id, RPC.internal, "Internal error");
   }
 }

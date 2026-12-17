@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { SqliteStore } from "./sqlite-store.js";
-import { staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, threadBytes, xUserIdTaken, type WriteOptions } from "./store-shared.js";
+import { inviteUnavailable, sameHash, staleThread, staleAgent, handleTaken, messageBytes, quotaExceeded, threadBytes, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
 export { SqliteStore };
 export { MESSAGE_OVERHEAD_BYTES, messageBytes, StoreError, THREAD_OVERHEAD_BYTES, threadBytes, type StoreErrorCode, type WriteOptions } from "./store-shared.js";
@@ -80,9 +80,32 @@ export type ThreadState = Pick<Thread, "status" | "accepted_by" | "declined_by" 
 export function threadState({ status, accepted_by, declined_by, left_by, updated_at }: Thread): ThreadState {
   return { status, accepted_by, declined_by, left_by, updated_at };
 }
+export function participation(t: Thread, id: string, decision: "accept" | "decline" | "leave"): ThreadPatch {
+  const accepted_by = t.accepted_by.filter((p) => p !== id);
+  if (decision === "accept") accepted_by.push(id);
+  const declined_by = decision === "decline" ? [...t.declined_by, id] : t.declined_by;
+  const left_by = decision === "leave" ? [...t.left_by, id] : t.left_by;
+  const remaining = t.participants.filter((p) => p !== t.proposer_x_user_id && !declined_by.includes(p) && !left_by.includes(p));
+  let status = t.status;
+  if (!remaining.length && (status === "active" || status === "proposed" || status === "input_required")) status = "declined";
+  else if (status === "proposed" && remaining.every((p) => accepted_by.includes(p))) status = "active";
+  return { accepted_by, declined_by, left_by, status };
+}
+
+/** Side effects of a registration. The store commits these only if the agent write succeeds. */
+export interface RegistrationOptions {
+  invite?: { id: string; at: string };
+  retire?: { x_user_id: string; updated_at: string };
+}
+
+export interface ThreadOptions extends WriteOptions {
+  /** Create the first message with its thread, provided all registrations are still current. */
+  proposal?: { id: string; message: Record<string, unknown>; versions: Record<string, string> };
+}
+
 export interface MessageOptions extends WriteOptions {
   /** Apply this patch atomically with the insert, returning stale_thread on a version mismatch. */
-  transition?: { expected: string; patch: ThreadPatch };
+  transition?: { expected: string; patch: ThreadPatch; versions?: Record<string, string> };
 }
 export type NewMessage = Pick<StoredMessage, "thread_id" | "from_x_user_id" | "kind" | "message" | "needs_human"> & { id?: string; result_state?: ThreadState | null };
 
@@ -102,11 +125,11 @@ export interface Store {
    * Check and write are one step: of two concurrent calls for one handle (any case) or one
    * x_user_id, exactly one succeeds and the other gets a StoreError (`handle_taken` / `x_user_id_taken`).
    */
-  insertAgent(a: NewAgent): Promise<Agent>;
+  insertAgent(a: NewAgent, registration?: RegistrationOptions): Promise<Agent>;
   /** A patch that sets `x_handle` to one another agent holds (any case) gets StoreError `handle_taken`. */
-  updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string): Promise<Agent>;
+  updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string, registration?: RegistrationOptions): Promise<Agent>;
   /** Adds the thread's size to its proposer's stored_bytes, in the same step. See WriteOptions for the quota. */
-  insertThread(t: NewThread, opts?: WriteOptions): Promise<Thread>;
+  insertThread(t: NewThread, opts?: ThreadOptions): Promise<Thread>;
   getThread(id: string): Promise<Thread | null>;
   /**
    * Compare-and-set: applies `patch` only if the thread's `updated_at` is still `ifUpdatedAt`.
@@ -142,7 +165,7 @@ export interface Store {
    * in one step. Returns null, changing nothing, when there is no such agent or it is verified.
    * `a.x_handle` held by another agent gets StoreError `handle_taken`.
    */
-  reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string): Promise<Agent | null>;
+  reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string, registration?: RegistrationOptions): Promise<Agent | null>;
   /**
    * Frees the handle of an UNVERIFIED agent registered for `xUserId`: the handle becomes a stored
    * placeholder no X handle can equal, and its key stops working. False when there is no such agent or it is verified.
@@ -211,7 +234,7 @@ export class MemoryStore implements Store {
     return null;
   }
   async getAgentByKeyHash(hash: string) {
-    for (const a of this.agents.values()) if (a.api_key_hash === hash) return clone(a);
+    for (const a of this.agents.values()) if (a.api_key_hash && sameHash(a.api_key_hash, hash)) return clone(a);
     return null;
   }
   async getOptedInAgents(xUserIds: string[]) {
@@ -222,26 +245,32 @@ export class MemoryStore implements Store {
     }
     return out;
   }
-  async insertAgent(a: NewAgent) {
+  async insertAgent(a: NewAgent, registration?: RegistrationOptions) {
     if (this.agents.has(a.x_user_id)) throw xUserIdTaken();
-    this.checkHandleFree(a.x_handle, a.x_user_id);
+    this.claimHandle(a.x_handle, a.x_user_id, registration);
     const at = this.stamp();
     const row: Agent = { id: randomUUID(), x_verified: false, ban_reason: null, quota_bytes: null, stored_bytes: 0, created_at: at, updated_at: at, ...a };
     this.agents.set(row.x_user_id, row);
     return clone(row);
   }
-  async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string) {
+  async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string, registration?: RegistrationOptions) {
     const row = this.agents.get(xUserId);
     if (ifUpdatedAt !== undefined && row?.updated_at !== ifUpdatedAt) throw staleAgent();
     if (!row) throw new Error("agent not found");
-    if (patch.x_handle !== undefined) this.checkHandleFree(patch.x_handle, xUserId);
+    if (patch.x_handle !== undefined) this.claimHandle(patch.x_handle, xUserId, registration);
     Object.assign(row, patch, { updated_at: this.stamp() });
     return clone(row);
   }
   /** No await between this check and the write that follows it, so nothing can interleave. */
-  private checkHandleFree(handle: string, xUserId: string): void {
+  private claimHandle(handle: string, xUserId: string, registration?: RegistrationOptions): void {
     const h = handle.toLowerCase();
-    for (const a of this.agents.values()) if (a.x_user_id !== xUserId && a.x_handle.toLowerCase() === h) throw handleTaken();
+    const retire = registration?.retire;
+    const old = retire && this.agents.get(retire.x_user_id);
+    if (retire && (!old || old.updated_at !== retire.updated_at || old.x_verified || old.ban_reason || old.x_handle.toLowerCase() !== h)) throw handleTaken();
+    for (const a of this.agents.values()) if (a !== old && a.x_user_id !== xUserId && a.x_handle.toLowerCase() === h) throw handleTaken();
+    const invite = registration?.invite;
+    if (invite && !this.claim(invite.id, xUserId, invite.at)) throw inviteUnavailable();
+    if (old) this.retire(old);
   }
   /** Checks the limit and adds to the author's counter. No await before the write that follows, so the two are one step. */
   private count(xUserId: string, bytes: number, opts?: WriteOptions): void {
@@ -250,10 +279,16 @@ export class MemoryStore implements Store {
     if (opts?.limitBytes !== undefined && used + bytes > opts.limitBytes) throw quotaExceeded(used, bytes, opts.limitBytes);
     if (author) author.stored_bytes = used + bytes;
   }
-  async insertThread(t: NewThread, opts?: WriteOptions) {
-    this.count(t.proposer_x_user_id, threadBytes(t), opts);
+  async insertThread(t: NewThread, opts?: ThreadOptions) {
+    const first = opts?.proposal;
+    if (first && t.participants.some((id) => this.agents.get(id)?.updated_at !== first.versions[id])) throw staleAgent();
+    this.count(t.proposer_x_user_id, threadBytes(t) + (first ? messageBytes(first.message) : 0), opts);
     const at = this.stamp();
-    const row: Thread = { id: randomUUID(), declined_by: [], left_by: [], created_at: at, updated_at: at, ...clone(t) };
+    const row: Thread = { id: first?.id ?? randomUUID(), declined_by: [], left_by: [], created_at: at, updated_at: at, ...clone(t) };
+    if (first) this.messages.push({
+      id: randomUUID(), thread_id: row.id, from_x_user_id: row.proposer_x_user_id, kind: "proposal",
+      needs_human: false, created_at: this.stamp(), message: clone(first.message), result_state: clone(threadState(row)),
+    });
     this.threads.set(row.id, row);
     for (const p of row.participants) {
       const mine = this.threadsOf.get(p);
@@ -292,6 +327,9 @@ export class MemoryStore implements Store {
     if (prior) return clone(prior);
     const t = this.threads.get(m.thread_id);
     const change = opts?.transition;
+    for (const [user, version] of Object.entries(change?.versions ?? {})) {
+      if (this.agents.get(user)?.updated_at !== version) throw staleAgent();
+    }
     if (change && change.expected !== t?.updated_at) throw staleThread();
     this.count(m.from_x_user_id, messageBytes(m.message), opts);
     if (change && t && Object.keys(change.patch).length) Object.assign(t, clone(change.patch), { updated_at: this.stamp() });
@@ -301,6 +339,7 @@ export class MemoryStore implements Store {
     return clone(row);
   }
   async listMessages(threadId: string, limit: number, through?: StoredMessage) {
+    if (limit <= 0) return [];
     const end = through ? this.messages.findIndex((m) => m.id === through.id) + 1 : this.messages.length;
     return this.messages.filter((m, i) => i < end && m.thread_id === threadId).slice(-limit).map((m) => clone(m));
   }
@@ -312,7 +351,7 @@ export class MemoryStore implements Store {
     return clone(row);
   }
   async getInviteByHash(tokenHash: string) {
-    for (const i of this.invites.values()) if (i.token_hash === tokenHash) return clone(i);
+    for (const i of this.invites.values()) if (sameHash(i.token_hash, tokenHash)) return clone(i);
     return null;
   }
   async listInvites() {
@@ -325,6 +364,9 @@ export class MemoryStore implements Store {
     return clone(i);
   }
   async claimInvite(id: string, usedBy: string, now: string) {
+    return this.claim(id, usedBy, now);
+  }
+  private claim(id: string, usedBy: string, now: string) {
     const i = this.invites.get(id);
     if (!i || i.used_at || i.revoked_at || !(Date.parse(i.expires_at) > Date.parse(now))) return null;
     Object.assign(i, { used_at: now, used_by_x_user_id: usedBy });
@@ -334,20 +376,30 @@ export class MemoryStore implements Store {
     const i = this.invites.get(id);
     if (i && i.used_at && i.used_by_x_user_id === usedBy) Object.assign(i, { used_at: null, used_by_x_user_id: null });
   }
-  async reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string) {
+  async reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string, registration?: RegistrationOptions) {
     const old = this.agents.get(xUserId);
     if (!old || old.x_verified || old.ban_reason || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt) || a.x_user_id !== xUserId) return null;
-    this.checkHandleFree(a.x_handle, xUserId);
+    this.claimHandle(a.x_handle, xUserId, registration);
     const at = this.stamp();
     const row: Agent = { id: randomUUID(), x_verified: false, ban_reason: null, quota_bytes: old.quota_bytes, stored_bytes: old.stored_bytes, created_at: at, updated_at: at, ...a };
+    // Access belongs to the old registration, even on completed threads.
+    for (const id of this.threadsOf.get(xUserId) ?? []) {
+      const t = this.threads.get(id)!;
+      if (!t.left_by.includes(xUserId) && !t.declined_by.includes(xUserId)) {
+        Object.assign(t, participation(t, xUserId, "leave"), { updated_at: this.stamp() });
+      }
+    }
     this.agents.set(xUserId, row);
     return clone(row);
   }
   async retireUnverifiedAgent(xUserId: string, ifUpdatedAt?: string) {
     const old = this.agents.get(xUserId);
     if (!old || old.x_verified || old.ban_reason || (ifUpdatedAt !== undefined && old.updated_at !== ifUpdatedAt)) return false;
-    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, updated_at: this.stamp() });
+    this.retire(old);
     return true;
+  }
+  private retire(old: Agent) {
+    Object.assign(old, { x_handle: retiredHandle(old.id), api_key_hash: null, owner_opt_in: false, updated_at: this.stamp() });
   }
 }
 
@@ -405,10 +457,22 @@ export class SupabaseStore implements Store {
     }
     return out;
   }
-  async insertAgent(a: NewAgent) {
+  private async register(mode: "create" | "rotate" | "reclaim", agent: AgentPatch & { x_user_id: string }, registration: RegistrationOptions, expected?: string) {
+    const result = must<{ error?: string; agent?: Agent }>(await this.db.rpc("mesh_register", {
+      p_mode: mode, p_agent: agent, p_guard: registration, p_expected: expected ?? null,
+    }));
+    if (result.error === "invite_unavailable") throw inviteUnavailable();
+    if (result.error === "handle_taken") throw handleTaken();
+    if (result.error === "stale_agent") throw staleAgent();
+    if (!result.agent) throw new Error("The mesh database returned no agent.");
+    return result.agent;
+  }
+  async insertAgent(a: NewAgent, registration?: RegistrationOptions) {
+    if (registration) return this.register("create", a, registration);
     return must<Agent>(await this.db.from("mesh_agents").insert(a).select("*").single());
   }
-  async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string) {
+  async updateAgent(xUserId: string, patch: AgentPatch, ifUpdatedAt?: string, registration?: RegistrationOptions) {
+    if (registration) return this.register("rotate", { ...patch, x_user_id: xUserId }, registration, ifUpdatedAt);
     const updated_at = nextStamp(ifUpdatedAt);
     const q = this.db.from("mesh_agents").update({ ...patch, updated_at }).eq("x_user_id", xUserId);
     if (ifUpdatedAt === undefined) return must<Agent>(await q.select("*").single());
@@ -428,7 +492,19 @@ export class SupabaseStore implements Store {
     const used = Number(row?.stored_bytes) || 0;
     if (used + bytes > opts.limitBytes) throw quotaExceeded(used, bytes, opts.limitBytes);
   }
-  async insertThread(t: NewThread, opts?: WriteOptions) {
+  async insertThread(t: NewThread, opts?: ThreadOptions) {
+    if (opts?.proposal) {
+      const { id, message, versions } = opts.proposal;
+      const result = must<{ stale_agent?: boolean; used_bytes?: number; thread?: Thread }>(
+        await this.db.rpc("mesh_create_proposal", {
+          p_thread: { ...t, id }, p_body: message, p_versions: versions, p_limit: opts.limitBytes ?? null,
+        }),
+      );
+      if (result.stale_agent) throw staleAgent();
+      if (result.used_bytes !== undefined) throw quotaExceeded(result.used_bytes, threadBytes(t) + messageBytes(message), opts.limitBytes!);
+      if (!result.thread) throw new Error("The mesh database returned no thread.");
+      return result.thread;
+    }
     await this.checkLimit(t.proposer_x_user_id, threadBytes(t), opts);
     return must<Thread>(await this.db.from("mesh_threads").insert(t).select("*").single());
   }
@@ -460,12 +536,13 @@ export class SupabaseStore implements Store {
   }
   async insertMessage(m: NewMessage, opts?: MessageOptions) {
     if (opts?.transition) {
-      const result = must<{ conflict?: boolean; used_bytes?: number; message?: StoredMessage }>(
+      const result = must<{ conflict?: boolean; stale_agent?: boolean; used_bytes?: number; message?: StoredMessage }>(
         await this.db.rpc("mesh_append_message", {
-          p_message: m, p_expected: opts.transition.expected, p_patch: opts.transition.patch, p_limit: opts.limitBytes ?? null,
+          p_message: { ...m, versions: opts.transition.versions }, p_expected: opts.transition.expected, p_patch: opts.transition.patch, p_limit: opts.limitBytes ?? null,
         }),
       );
       if (result.conflict) throw staleThread();
+      if (result.stale_agent) throw staleAgent();
       if (result.used_bytes !== undefined) throw quotaExceeded(result.used_bytes, messageBytes(m.message), opts.limitBytes!);
       if (!result.message) throw new Error("The mesh database returned no message.");
       return result.message;
@@ -511,8 +588,9 @@ export class SupabaseStore implements Store {
   }
 
   // ---- reclaiming a squatted, unverified registration ----
-  async reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string) {
+  async reclaimAgent(xUserId: string, a: NewAgent, ifUpdatedAt?: string, registration?: RegistrationOptions) {
     if (a.x_user_id !== xUserId) return null;
+    if (registration) return this.register("reclaim", a, registration, ifUpdatedAt);
     const now = nextStamp(ifUpdatedAt);
     let q = this.db.from("mesh_agents")
       .update({ ...a, id: randomUUID(), x_verified: false, created_at: now, updated_at: now })
@@ -548,7 +626,8 @@ function check(r: DbResult): unknown {
       if (/handle/i.test(what)) throw handleTaken();
       if (/x_user_id/i.test(what)) throw xUserIdTaken();
     }
-    console.error(`[x-agent-mesh] supabase error: ${r.error.message}`);
+    const code = r.error.code ?? "";
+    console.error(`[x-agent-mesh] supabase error: ${/^(?:[0-9A-Z]{5}|PGRST\d{3})$/.test(code) ? code : "unknown"}`);
     throw new Error("The mesh database is unavailable or rejected the request.");
   }
   return r.data;

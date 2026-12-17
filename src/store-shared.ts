@@ -1,8 +1,16 @@
 // What every store agrees on besides the row types: the errors a caller can act on, and how the
 // bytes an agent has stored are counted.
 // Kept apart from store.ts so that sqlite-store.ts can import values without an import cycle.
+import { timingSafeEqual } from "node:crypto";
 
-export type StoreErrorCode = "stale_thread" | "stale_agent" | "handle_taken" | "x_user_id_taken" | "quota_exceeded";
+/** Key and invite digests have a fixed size. A malformed stored digest must fail closed. */
+export function sameHash(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+export type StoreErrorCode = "invite_unavailable" | "stale_thread" | "stale_agent" | "handle_taken" | "x_user_id_taken" | "quota_exceeded";
 
 /**
  * A write the store refused for a reason the caller can act on. Every other database failure stays
@@ -20,6 +28,7 @@ export class StoreError extends Error {
   }
 }
 
+export const inviteUnavailable = () => new StoreError("invite_unavailable", "This invite could not be used.");
 export const staleThread = () => new StoreError("stale_thread", "The thread changed.");
 export const staleAgent = () => new StoreError("stale_agent", "The agent changed. Authenticate again.");
 export const handleTaken = () => new StoreError("handle_taken", "This x_handle is already registered to a different x_user_id.");

@@ -4,7 +4,8 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { LIMITS, type MeshConfig } from "./config.js";
 import { RateLimiter } from "./ratelimit.js";
-import { messageBytes, StoreError, threadBytes, threadState, type Agent, type AgentPatch, type Invite, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
+import { sameHash } from "./store-shared.js";
+import { messageBytes, participation, StoreError, threadBytes, type Agent, type AgentPatch, type Invite, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
 import { UNVERIFIED_NOTE, XAuth } from "./xauth.js";
 
@@ -31,7 +32,6 @@ export interface CallContext {
 }
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
-const sameHash = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 /** Constant-time comparison of two secrets of any length: both are hashed first, so the lengths always match. */
 const sameSecret = (a: string, b: string) => timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 
@@ -40,8 +40,6 @@ const OPEN: ThreadStatus[] = ["active", "input_required"];
 const TERMINAL: ThreadStatus[] = ["completed", "declined", "canceled"];
 const NO_THREAD = "No such thread, or you are not a participant in it.";
 const MAX_MUTUAL_SETS = 5000;
-/** Stands in for a thread id that does not exist yet, when measuring a message. */
-const NIL_UUID = "00000000-0000-0000-0000-000000000000";
 /** What a stored row costs besides its text: ids, timestamps, the A2A envelope. */
 const WRITE_OVERHEAD_BYTES = 512;
 
@@ -94,24 +92,12 @@ function participates(t: Thread, id: string) {
   return t.participants.includes(id) && !t.declined_by.includes(id) && !t.left_by.includes(id);
 }
 
-function participation(t: Thread, id: string, decision: "accept" | "decline" | "leave"): ThreadPatch {
-  const accepted_by = t.accepted_by.filter((p) => p !== id);
-  if (decision === "accept") accepted_by.push(id);
-  const declined_by = decision === "decline" ? [...t.declined_by, id] : t.declined_by;
-  const left_by = decision === "leave" ? [...t.left_by, id] : t.left_by;
-  const remaining = t.participants.filter((p) => p !== t.proposer_x_user_id && !declined_by.includes(p) && !left_by.includes(p));
-  let status = t.status;
-  if (!remaining.length) status = "declined";
-  else if (status === "proposed" && remaining.every((p) => accepted_by.includes(p))) status = "active";
-  return { accepted_by, declined_by, left_by, status };
-}
-
 export class Mesh {
   private agentLimiter: RateLimiter;
   private ipLimiter: RateLimiter;
   private authFailLimiter: RateLimiter;
   /** The mutual set each agent last supplied (x_user_id → ids), kept for cfg.mutualTtlMs. In memory: lost on restart. */
-  private mutuals = new Map<string, { ids: Set<string>; at: number }>();
+  private mutuals = new Map<string, { agentId: string; ids: Set<string>; at: number }>();
   /** The number of ids held across all of `mutuals`. */
   private mutualIds = 0;
   /** Bytes each agent may still store (cfg.writeRate). */
@@ -189,6 +175,7 @@ export class Mesh {
     try {
       return await write();
     } catch (e) {
+      if (e instanceof StoreError && e.code === "stale_agent") throw new MeshError("conflict", "A registration changed. Retry with the current key and participants.");
       if (e instanceof StoreError && e.code === "quota_exceeded") throw this.quotaError(self, e.usage?.usedBytes ?? 0);
       throw e;
     }
@@ -282,44 +269,41 @@ export class Mesh {
     const holderBlocks = Boolean(holder && holder.x_user_id !== input.x_user_id);
     if (holder && holderBlocks && !this.staleUnverified(holder)) throw handleTaken();
 
-    // Claim the invite only once the registration can succeed; released again if a write fails.
-    if (invite && !(await this.store.claimInvite(invite.id, input.x_user_id, new Date(this.now()).toISOString()))) {
-      throw this.inviteProblem(await this.store.getInviteByHash(invite.token_hash)) ?? new MeshError("forbidden", "This invite could not be used.");
-    }
+    // Commit the claim, any retirement and the registration together. A lost response
+    // must never make an already-spent invite reusable.
+    const at = new Date(this.now()).toISOString();
+    const registration = {
+      invite: invite ? { id: invite.id, at } : undefined,
+      retire: holder && holderBlocks ? { x_user_id: holder.x_user_id, updated_at: holder.updated_at } : undefined,
+    };
+    const apiKey = "xam_" + randomBytes(32).toString("base64url");
+    const staysVerified = existing?.x_verified && existing.x_handle.toLowerCase() === input.x_handle.toLowerCase();
+    const fields = {
+      x_handle: input.x_handle,
+      agent_card_url: input.agent_card_url ?? null,
+      display_name: input.display_name ? clean(input.display_name, 100) : null,
+      owner_opt_in: true,
+      opted_in_at: rotating ? (existing?.opted_in_at ?? at) : at,
+      api_key_hash: sha256(apiKey),
+      ...(rotating && !staysVerified ? { x_verified: false, created_at: at } : {}),
+    };
+    const row = { x_user_id: input.x_user_id, ...fields };
     try {
-      if (holder && holderBlocks && !(await this.store.retireUnverifiedAgent(holder.x_user_id, holder.updated_at))) throw handleTaken();
-      const apiKey = "xam_" + randomBytes(32).toString("base64url");
-      const staysVerified = existing?.x_verified && existing.x_handle.toLowerCase() === input.x_handle.toLowerCase();
-      const fields = {
-        x_handle: input.x_handle,
-        agent_card_url: input.agent_card_url ?? null,
-        display_name: input.display_name ? clean(input.display_name, 100) : null,
-        owner_opt_in: true,
-        opted_in_at: rotating ? (existing?.opted_in_at ?? new Date(this.now()).toISOString()) : new Date(this.now()).toISOString(),
-        api_key_hash: sha256(apiKey),
-        // Verification proved the X account's id and its handle at that time. A key holder renaming
-        // the agent afterwards has proven nothing about the new handle: verify again.
-        ...(rotating && !staysVerified ? { x_verified: false, created_at: new Date(this.now()).toISOString() } : {}),
-      };
-      // The checks above give the usual answers. The store repeats them atomically with the write,
-      // so two registrations racing for one handle (or one x_user_id) cannot both succeed.
-      let agent: Agent;
-      try {
-        if (reclaim) {
-          const r = await this.store.reclaimAgent(input.x_user_id, { x_user_id: input.x_user_id, ...fields }, existing!.updated_at);
-          if (!r) throw idTaken();
-          agent = r;
-        } else {
-          agent = rotating && existing ? await this.store.updateAgent(existing.x_user_id, fields, existing.updated_at) : await this.store.insertAgent({ x_user_id: input.x_user_id, ...fields });
-        }
-      } catch (e) {
-        if (e instanceof StoreError && e.code === "handle_taken") throw handleTaken();
-        if (e instanceof StoreError && (e.code === "x_user_id_taken" || e.code === "stale_agent")) throw idTaken();
-        throw e;
-      }
+      const agent = !existing ? await this.store.insertAgent(row, registration)
+        : rotating ? await this.store.updateAgent(existing.x_user_id, fields, existing.updated_at, registration)
+        : await this.store.reclaimAgent(existing.x_user_id, row, existing.updated_at, registration);
+      if (!agent) throw idTaken();
+      if (existing) this.xauth.invalidate(existing.id);
+      if (holder && holderBlocks) this.xauth.invalidate(holder.id);
       return { agent, apiKey, rotated: rotating, reclaimed: reclaim };
     } catch (e) {
-      if (invite) await this.store.releaseInvite(invite.id, input.x_user_id).catch(() => {});
+      if (e instanceof StoreError) {
+        if (e.code === "invite_unavailable" && invite) {
+          throw this.inviteProblem(await this.store.getInviteByHash(invite.token_hash)) ?? new MeshError("forbidden", e.message);
+        }
+        if (e.code === "handle_taken") throw handleTaken();
+        if (e.code === "x_user_id_taken" || e.code === "stale_agent") throw idTaken();
+      }
       throw e;
     }
   }
@@ -327,10 +311,11 @@ export class Mesh {
   /** Release the handle while retaining the account id, key and thread history. The legacy
    * non-null handle column uses a unique value outside the space of valid X handles. */
   async unlinkX(self: Agent) {
-    await this.store.updateAgent(self.x_user_id, {
+    if (self.x_handle.startsWith("~retired-")) throw new MeshError("conflict", "This registration is retired.");
+    await this.stored(self, () => this.store.updateAgent(self.x_user_id, {
       x_verified: false, x_handle: `~unlinked-${self.id}`, owner_opt_in: false, opted_in_at: null,
       created_at: new Date(this.now()).toISOString(),
-    }, self.updated_at);
+    }, self.updated_at));
     this.xauth.invalidate(self.id);
     this.forgetMutuals(self.x_user_id);
     return { agent_id: self.id, x_verified: false, x_handle: null };
@@ -338,11 +323,10 @@ export class Mesh {
 
   // ---- operator actions ----
 
-  requireOperator(ctx: CallContext, adminToken?: string) {
+  requireOperator(ctx: CallContext) {
     const required = this.cfg.adminToken;
     if (!required) throw new MeshError("forbidden", "Operator access needs MESH_ADMIN_TOKEN to be set on the server.");
-    const offered = [adminToken, ctx.adminToken].filter((t): t is string => typeof t === "string" && t !== "");
-    if (!offered.some((t) => sameSecret(t, required))) throw new MeshError("unauthorized", "Operator authentication required: send MESH_ADMIN_TOKEN as the X-Mesh-Admin-Token header.");
+    if (!ctx.adminToken || !sameSecret(ctx.adminToken, required)) throw new MeshError("unauthorized", "Operator authentication required: send MESH_ADMIN_TOKEN as the X-Mesh-Admin-Token header.");
   }
 
   // Append before acting, so an audit outage fails closed. Never pass a request body, free
@@ -440,8 +424,8 @@ export class Mesh {
   }
 
   /** Mints a single-use invite. The token is returned once; only its hash is stored. */
-  async mintInvite(ctx: CallContext, input: MintInviteInput, adminToken?: string) {
-    this.requireOperator(ctx, adminToken);
+  async mintInvite(ctx: CallContext, input: MintInviteInput) {
+    this.requireOperator(ctx);
     const days = input.expires_in_days ?? INVITE_DEFAULT_DAYS;
     if (!Number.isFinite(days) || days <= 0 || days > INVITE_MAX_DAYS) throw new MeshError("invalid", "expires_in_days must be more than 0 and at most " + INVITE_MAX_DAYS + ".");
     if (input.x_user_id !== undefined && !/^\d{1,20}$/.test(input.x_user_id)) throw new MeshError("invalid", "x_user_id must be 1-20 digits.");
@@ -462,14 +446,14 @@ export class Mesh {
     return { invite_token: token, invite: this.inviteView(row), note: "Shown once: only its hash is stored. Give it only to the person you invited; it works for one registration." };
   }
 
-  async listInvites(ctx: CallContext, adminToken?: string) {
-    this.requireOperator(ctx, adminToken);
+  async listInvites(ctx: CallContext) {
+    this.requireOperator(ctx);
     await this.audit(ctx, "invite.list", "invites");
     return { invites: (await this.store.listInvites()).map((i) => this.inviteView(i)) };
   }
 
-  async revokeInvite(ctx: CallContext, id: string, adminToken?: string) {
-    this.requireOperator(ctx, adminToken);
+  async revokeInvite(ctx: CallContext, id: string) {
+    this.requireOperator(ctx);
     if (!UUID.test(id)) throw new MeshError("not_found", "No such invite.");
     await this.audit(ctx, "invite.revoke", id);
     const row = await this.store.revokeInvite(id, new Date(this.now()).toISOString());
@@ -500,7 +484,8 @@ export class Mesh {
    * sets go first, then the least recently supplied. An agent whose set was dropped is simply told
    * to call list_mutual_agents again.
    */
-  private rememberMutuals(xUserId: string, ids: Set<string>) {
+  private rememberMutuals(self: Agent, ids: Set<string>) {
+    const xUserId = self.x_user_id;
     const t = this.now();
     this.forgetMutuals(xUserId);
     const over = () => this.mutuals.size >= MAX_MUTUAL_SETS || this.mutualIds + ids.size > LIMITS.mutualIdsTotal;
@@ -508,13 +493,14 @@ export class Mesh {
       for (const [k, v] of this.mutuals) if (t - v.at > this.cfg.mutualTtlMs) this.forgetMutuals(k);
       while (this.mutuals.size > 0 && over()) this.forgetMutuals(this.mutuals.keys().next().value as string);
     }
-    this.mutuals.set(xUserId, { ids, at: t });
+    this.mutuals.set(xUserId, { agentId: self.id, ids, at: t });
     this.mutualIds += ids.size;
   }
 
-  private rememberedMutuals(xUserId: string): Set<string> | null {
+  private rememberedMutuals(self: Agent): Set<string> | null {
+    const xUserId = self.x_user_id;
     const m = this.mutuals.get(xUserId);
-    if (!m) return null;
+    if (!m || m.agentId !== self.id) return null;
     if (this.now() - m.at > this.cfg.mutualTtlMs) {
       this.forgetMutuals(xUserId);
       return null;
@@ -537,7 +523,7 @@ export class Mesh {
    * lists of other people's ids runs out. Taken before anything is remembered or looked up.
    */
   private chargeMutuals(self: Agent, ids: Set<string>, ip: string | undefined) {
-    const previous = this.rememberedMutuals(self.x_user_id);
+    const previous = this.rememberedMutuals(self);
     let fresh = 0;
     for (const id of ids) if (!previous?.has(id)) fresh++;
     if (fresh === 0) return;
@@ -560,7 +546,7 @@ export class Mesh {
   async listMutuals(self: Agent, followerIds: string[], followingIds: string[], ip?: string) {
     const ids = this.intersect(self, followerIds, followingIds);
     this.chargeMutuals(self, ids, ip);
-    this.rememberMutuals(self.x_user_id, ids);
+    this.rememberMutuals(self, ids);
     // On a verified-only mesh an unverified caller is shown nobody (README: it "cannot see mutuals"):
     // otherwise any invited key could look up which X ids have agents here before proving who it is.
     const callerUnverified = this.cfg.requireVerified && !self.x_verified;
@@ -589,29 +575,28 @@ export class Mesh {
     if (lists) {
       mutualIds = this.intersect(self, lists.followerIds, lists.followingIds);
       this.chargeMutuals(self, mutualIds, ip);
-      this.rememberMutuals(self.x_user_id, mutualIds);
+      this.rememberMutuals(self, mutualIds);
     } else {
-      mutualIds = this.rememberedMutuals(self.x_user_id);
+      mutualIds = this.rememberedMutuals(self);
     }
     if (!mutualIds) {
       throw new MeshError("forbidden", "The server has no recent mutual set for you. Call list_mutual_agents with your owner's follower and following IDs first (remembered for a limited time), or pass follower_ids and following_ids here.");
     }
     const notMutual = others.filter((id) => !mutualIds.has(id));
     if (notMutual.length) throw new MeshError("forbidden", `Not among your mutuals as last supplied: ${notMutual.join(", ")}. You can only propose goals to mutuals.`);
-    const registered = new Set((await this.store.getOptedInAgents(others)).filter((a) => this.usable(a)).map((a) => a.x_user_id));
+    const agents = (await this.store.getOptedInAgents(others)).filter((a) => this.usable(a));
+    const registered = new Set(agents.map((a) => a.x_user_id));
     const missing = others.filter((id) => !registered.has(id));
     if (missing.length) throw new MeshError("forbidden", `Not registered, opted-in${this.cfg.requireVerified ? ", verified" : ""} mesh agents: ${missing.join(", ")}.`);
 
     // The goal is stored twice: on the thread and as its first message.
     const row: NewThread = { goal, proposer_x_user_id: self.x_user_id, participants: [self.x_user_id, ...others], accepted_by: [self.x_user_id], status: "proposed" };
-    // The first message names the thread, whose id does not exist yet: measure it with an id of the same length.
-    const firstBytes = messageBytes(this.compose(NIL_UUID, self, { text: goal, messageId }));
-    const limit = this.admit(self, threadBytes(row) + firstBytes);
+    const id = randomUUID();
+    const message = this.compose(id, self, { text: goal, messageId });
+    const limitBytes = this.admit(self, threadBytes(row) + messageBytes(message));
     this.charge(self, 2 * Buffer.byteLength(goal));
-    // The thread is only let in if its first message will fit after it.
-    const thread = await this.stored(self, () => this.store.insertThread(row, limit === undefined ? undefined : { limitBytes: limit - firstBytes }));
-    await this.record(thread, self, "proposal", this.compose(thread.id, self, { text: goal, messageId }), false, limit);
-    return thread;
+    const versions = Object.fromEntries([self, ...agents].map((a) => [a.x_user_id, a.updated_at]));
+    return this.stored(self, () => this.store.insertThread(row, { limitBytes, proposal: { id, message, versions } }));
   }
 
   /** The thread, if the caller participates in it (same error whether it's missing or someone else's). */
@@ -626,8 +611,10 @@ export class Mesh {
   }
 
   async messages(self: Agent, threadId: string, limit: number = LIMITS.readDefault): Promise<{ thread: Thread; messages: StoredMessage[] }> {
-    const thread = await this.thread(self, threadId);
-    return { thread, messages: await this.store.listMessages(threadId, Math.min(Math.max(1, limit), LIMITS.readMax)) };
+    await this.thread(self, threadId);
+    const messages = await this.store.listMessages(threadId, Math.min(Math.max(1, limit), LIMITS.readMax));
+    // A participant may have left while the history query was in flight.
+    return { thread: await this.thread(self, threadId), messages };
   }
 
   /** Read, decide, compare-and-set; retried when another participant changed the thread in between. */
@@ -644,6 +631,10 @@ export class Mesh {
 
   /** The A2A message that will be stored: built before anything is written, so its exact size can be checked against the quota first. */
   private compose(threadId: string, self: Agent, m: { text: string; data?: Record<string, unknown>; role?: "agent" | "user"; messageId?: string }): Record<string, unknown> {
+    // An identifier must round-trip through JSON, UTF-8 storage and the public history view.
+    if (m.messageId !== undefined && (!m.messageId || m.messageId.length > 128 || clean(m.messageId, 128) !== m.messageId)) {
+      throw new MeshError("invalid", "Use a printable message ID of 1–128 characters without hidden characters or extra whitespace.");
+    }
     return {
       kind: "message",
       role: m.role ?? "agent",
@@ -655,15 +646,6 @@ export class Mesh {
     };
   }
 
-  /** Stores a composed message. `limitBytes` is what `admit` returned for it. */
-  private async record(thread: Thread, self: Agent, kind: MessageKind, message: Record<string, unknown>, needsHuman: boolean, limitBytes: number | undefined): Promise<StoredMessage> {
-    return this.stored(self, () =>
-      this.store.insertMessage({
-        thread_id: thread.id, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message, result_state: threadState(thread),
-      }, { limitBytes }),
-    );
-  }
-
   private pendingMessages = new Map<string, Promise<Delivery>>();
 
   /** Join overlapping retries before spending the in-memory write budget. The store arbitrates
@@ -673,34 +655,44 @@ export class Mesh {
     kind: MessageKind;
     body: Record<string, unknown>;
     needsHuman?: boolean;
-    cost: number;
+    cost: number | null;
     control: boolean;
+    payee?: Agent;
   }, decide: (t: Thread) => ThreadPatch): Promise<Delivery> {
     const { messageId, kind, body, needsHuman = false, cost, control } = input;
-    const key = JSON.stringify([threadId, self.x_user_id, body.messageId]);
+    const key = JSON.stringify([threadId, self.id, body.messageId]);
     const pending = this.pendingMessages.get(key);
     if (pending) return pending;
     const write = async () => {
+      const id = randomUUID();
+      const versions = { [self.x_user_id]: self.updated_at };
+      if (input.payee) versions[input.payee.x_user_id] = input.payee.updated_at;
       let charged = false;
+      const receipt = (t: Thread, message: StoredMessage) => {
+        // Another process can win after the lookup but before the conditional insert.
+        if (charged && cost !== null && message.id !== id) this.writeLimiter.refund(self.id, cost + WRITE_OVERHEAD_BYTES);
+        return { thread: { ...t, ...message.result_state }, message };
+      };
       for (let attempt = 0; attempt < LIMITS.participants; attempt++) {
         const t = await this.store.getThread(threadId);
         if (!t || !t.participants.includes(self.x_user_id)) throw new MeshError("not_found", NO_THREAD);
         const prior = messageId !== undefined ? await this.store.getMessageById(threadId, self.x_user_id, messageId) : null;
         // A decline receipt has no history. Departed agents cannot replay other messages.
-        if (!participates(t, self.x_user_id) && prior?.kind !== "decline") throw new MeshError("not_found", NO_THREAD);
-        if (prior) return { thread: { ...t, ...prior.result_state }, message: prior };
+        if (!participates(t, self.x_user_id) &&
+            !(prior?.kind === "decline" && prior.message.senderAgentId === self.id)) throw new MeshError("not_found", NO_THREAD);
+        if (prior) return receipt(t, prior);
         const limitBytes = this.admit(self, messageBytes(body), control);
         const patch = decide(t);
-        if (!charged) {
+        if (!charged && cost !== null) {
           this.charge(self, cost);
           charged = true;
         }
         try {
           const message = await this.stored(self, () => this.store.insertMessage(
-            { thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: body },
-            { limitBytes, transition: { expected: t.updated_at, patch } },
+            { id, thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: body },
+            { limitBytes, transition: { expected: t.updated_at, patch, versions } },
           ));
-          return { thread: { ...t, ...message.result_state }, message };
+          return receipt(t, message);
         } catch (e) {
           if (!(e instanceof StoreError && e.code === "stale_thread")) throw e;
         }
@@ -722,6 +714,8 @@ export class Mesh {
 
   async respond(self: Agent, threadId: string, accept: boolean, messageId?: string): Promise<Delivery> {
     const note = this.compose(threadId, self, { text: accept ? "Accepted the goal." : "Declined the goal.", messageId });
+    // Only this registration may replay a decline after it loses thread access.
+    if (!accept) note.senderAgentId = self.id;
     const input = { messageId, body: note, cost: 0, control: true };
     return this.deliver(self, threadId, { ...input, kind: accept ? "accept" : "decline" }, (t) => {
       if (t.status !== "proposed") throw new MeshError("conflict", `This thread is ${t.status}; only a proposed thread can be accepted or declined.`);
@@ -768,11 +762,10 @@ export class Mesh {
    * is no code path here or anywhere else in this repo that moves money.
    */
   async proposePayment(self: Agent, threadId: string, p: { toHandle: string; amount: number; currency: string; memo: string }) {
-    const t = await this.thread(self, threadId);
-    if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; payment drafts need an active or input_required thread.`);
     if (!self.owner_opt_in) throw new MeshError("forbidden", "Register a handle before drafting payments.");
+    await this.thread(self, threadId);
     const payee = await this.store.getAgentByHandle(p.toHandle);
-    if (!payee || !participates(t, payee.x_user_id) || payee.x_user_id === self.x_user_id) {
+    if (!payee?.owner_opt_in || payee.ban_reason || payee.x_user_id === self.x_user_id) {
       throw new MeshError("forbidden", "Payment drafts can only name another participant of this thread as the payee.");
     }
     const draft = {
@@ -790,22 +783,24 @@ export class Mesh {
       text: `Payment draft (not sent, moves no money): @${self.x_handle} proposes to pay @${payee.x_handle} ${p.amount} ${p.currency}.`,
       data: draft,
     });
-    const limit = this.admit(self, messageBytes(composed));
-    this.charge(self, Buffer.byteLength(p.memo));
-    const message = await this.record(t, self, "payment_draft", composed, false, limit);
-    return { thread: t, draft: { draft_id: message.id, thread_id: threadId, ...draft, created_at: message.created_at } };
+    const { thread, message } = await this.deliver(self, threadId, {
+      kind: "payment_draft", body: composed, cost: Buffer.byteLength(p.memo), control: false, payee,
+    }, (t) => {
+      if (!participates(t, payee.x_user_id)) throw new MeshError("forbidden", "Payment drafts can only name another participant of this thread as the payee.");
+      if (!OPEN.includes(t.status)) throw new MeshError("conflict", `This thread is ${t.status}; payment drafts need an active or input_required thread.`);
+      return {};
+    });
+    return { thread, draft: { draft_id: message.id, thread_id: threadId, ...draft, created_at: message.created_at } };
   }
 
   async cancel(self: Agent, threadId: string): Promise<Thread> {
     // Never charged to the write budget, and allowed into the quota's reserve: an agent that is
     // out of either can still cancel.
     const note = this.compose(threadId, self, { text: "Canceled the thread." });
-    const limit = this.admit(self, messageBytes(note), true);
-    const thread = await this.transition(self, threadId, (t) => {
+    const { thread } = await this.deliver(self, threadId, { kind: "status", body: note, cost: null, control: true }, (t) => {
       if (TERMINAL.includes(t.status)) throw new MeshError("conflict", `This thread is already ${t.status} and cannot be canceled.`);
       return { status: "canceled" };
     });
-    await this.record(thread, self, "status", note, false, limit);
     return thread;
   }
 }

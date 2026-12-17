@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { handleA2A } from "../src/a2a.js";
 import { testConfig } from "../src/config.js";
 import { Mesh, type CallContext } from "../src/mesh.js";
@@ -22,6 +22,54 @@ async function send(mesh: Mesh, ctx: CallContext, taskId: string, messageId: str
 
 describe.each(["memory", "sqlite"])("message retries (%s)", (kind) => {
   const make = () => new Mesh(kind === "memory" ? new MemoryStore() : new SqliteStore(":memory:"), testConfig());
+
+  it("rejects ids that cannot round-trip and treats SQL punctuation as ordinary text", async () => {
+    const mesh = make();
+    const { alice, threadId } = await activeThread(mesh);
+    const a = await mesh.auth(alice.ctx);
+    for (const messageId of ["id\u0000suffix", "\ud800", "a\u200bb", " spaced "]) {
+      await expect(mesh.post(a, threadId, { text: "no", messageId })).rejects.toMatchObject({ code: "invalid" });
+    }
+    const id = "x' OR 1=1 --";
+    const first = await send(mesh, alice.ctx, threadId, id);
+    expect(first.history.at(-1).messageId).toBe(id);
+    expect(await send(mesh, alice.ctx, threadId, id)).toEqual(first);
+    expect(await mesh.store.listMessages(threadId, 10)).toHaveLength(3);
+  });
+
+  it("refunds the losing writer's budget when a different mesh wins just before insert", async () => {
+    const mesh = make();
+    const { alice, threadId } = await activeThread(mesh);
+    const other = new Mesh(mesh.store, testConfig({ writeRate: { capacity: 520, refillPerSec: 0.0001 } }));
+    const a = await mesh.auth(alice.ctx);
+    const original = mesh.store.insertMessage.bind(mesh.store);
+    vi.spyOn(mesh.store, "insertMessage").mockImplementationOnce(async (m, opts) => {
+      await mesh.post(a, threadId, { text: "first", messageId: "race", needsHuman: true });
+      return original(m, opts);
+    });
+    const replay = await other.post(a, threadId, { text: "second", messageId: "race", setStatus: "completed" });
+    expect(replay.thread.status).toBe("input_required");
+    expect(replay.message.message.parts).toEqual([{ kind: "text", text: "first" }]);
+    await other.post(a, threadId, { text: "next" });
+    expect(await mesh.store.listMessages(threadId, 10)).toHaveLength(4);
+  });
+
+  it("rolls back cancellation and the entire proposal when a competing write consumes quota", async () => {
+    const mesh = make();
+    const { alice, threadId } = await activeThread(mesh);
+    const stale = await mesh.auth(alice.ctx);
+    await mesh.post(stale, threadId, { text: "x".repeat(700) });
+    const used = (await mesh.auth(alice.ctx)).stored_bytes;
+    mesh.cfg.agentQuotaBytes = used + 350;
+    await expect(mesh.propose(stale, "another", ["2"])).rejects.toMatchObject({ code: "quota_exceeded" });
+    expect(await mesh.threads(stale)).toHaveLength(1);
+    expect((await mesh.auth(alice.ctx)).stored_bytes).toBe(used);
+    mesh.cfg.agentQuotaBytes = 0;
+    for (let i = 0; i < 18; i++) await mesh.post(stale, threadId, { text: "x".repeat(4000) });
+    mesh.cfg.agentQuotaBytes = 1;
+    await expect(mesh.cancel(stale, threadId)).rejects.toMatchObject({ code: "quota_exceeded" });
+    expect((await mesh.thread(stale, threadId)).status).toBe("active");
+  });
 
   it("replays the original result after later posts and completion, even at quota", async () => {
     const mesh = make();

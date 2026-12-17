@@ -45,6 +45,30 @@ it("requires the operator header on every new route and shares the failed login 
 });
 
 describe.each(["memory", "sqlite"])("operator actions (%s)", (kind) => {
+  it("prevents in-flight writes and verification callbacks after operator revocation", async () => {
+    const { mesh, admin, store, a, b } = await setup(kind);
+    const stale = await mesh.auth({ ip: "a", apiKey: a.api_key });
+    const t = await mesh.propose(stale, "plan", ["2"], { followerIds: ["2"], followingIds: ["2"] });
+    await mesh.accept(await mesh.auth({ ip: "b", apiKey: b.api_key }), t.id, true);
+    const ticket = new URL(a.verify_url).searchParams;
+    const pending = mesh.xauth.login(ticket, "a");
+    expect(pending.status).toBe(302);
+    const state = new URL(pending.headers.Location!).searchParams.get("state")!;
+    expect((await admin("agents/1/revoke-key", {})).status).toBe(200);
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected outbound call"));
+    try {
+      const response = await mesh.xauth.callback(new URLSearchParams({ state, code: "fixture" }), pending.headers["Set-Cookie"]);
+      expect(response.status).toBe(400);
+      expect(request).not.toHaveBeenCalled();
+    } finally {
+      request.mockRestore();
+    }
+    await expect(mesh.post(stale, t.id, { text: "late" })).rejects.toMatchObject({ code: "conflict" });
+    await expect(mesh.propose(stale, "late", ["2"], { followerIds: ["2"], followingIds: ["2"] })).rejects.toMatchObject({ code: "conflict" });
+    expect((await store.listMessages(t.id, 10)).map((m) => m.kind)).toEqual(["proposal", "accept"]);
+    if (store instanceof SqliteStore) store.close();
+  });
+
   it("paginates agents, revokes and rotates keys and audits reads and writes without disclosing credentials", async () => {
     const { admin, base, a, b, store } = await setup(kind);
     const page = (await admin("agents?limit=1")).body;
@@ -146,4 +170,14 @@ it("uses the CLI to operate on a loopback test mesh", async () => {
   expect((await cli("agents", "1", "0")).agents).toHaveLength(1);
   await cli("quota", a.agent_id, "1000");
   expect((await cli("audit")).entries).toContainEqual(expect.objectContaining({ action: "agent.quota", target: a.agent_id }));
+});
+
+it("keeps malformed operator tokens out of CLI diagnostics", async () => {
+  const { base } = await setup();
+  const result = await promisify(execFile)(process.execPath, ["scripts/invite-cli.mjs", "list"], {
+    env: { MESH_ADMIN_TOKEN: "private-fixture\nsecond-line", MESH_URL: base },
+  }).catch((err) => err);
+  expect(result.code).toBe(1);
+  expect(result.stderr).toContain("Operator request failed");
+  expect(result.stderr).not.toMatch(/private-fixture|second-line/);
 });

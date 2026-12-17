@@ -19,24 +19,23 @@ function usage(code) {
 }
 
 async function call(method, path, body) {
-  const res = await fetch(url + path, {
-    method,
-    redirect: "error",
-    headers: { "X-Mesh-Admin-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
-  const text = await res.text();
-  let parsed = text;
   try {
-    parsed = JSON.parse(text);
+    const res = await fetch(url + path, {
+      method,
+      redirect: "error",
+      headers: { "X-Mesh-Admin-Token": token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    if (!res.ok) {
+      console.error(`Operator request failed (HTTP ${res.status}).`);
+      process.exit(1);
+    }
+    return await res.json();
   } catch {
-    /* not JSON */
-  }
-  if (!res.ok) {
-    console.error(`HTTP ${res.status}: ${typeof parsed === "string" ? parsed : JSON.stringify(parsed)}`);
+    // Fetch errors can include header values. A gateway may also echo credentials.
+    console.error("Operator request failed. Check MESH_URL, MESH_ADMIN_TOKEN and server availability.");
     process.exit(1);
   }
-  return parsed;
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
