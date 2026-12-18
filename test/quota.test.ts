@@ -502,7 +502,7 @@ describe.each([
     // Two proposals to alice while she still has room to be named (being named costs her nothing).
     const p1 = (await call(mesh, bob.ctx, "propose_goal", { goal: "to accept", participant_x_user_ids: ["1"] })).body.thread.thread_id as string;
     const p2 = (await call(mesh, carol.ctx, "propose_goal", { goal: "to decline", participant_x_user_ids: ["1"] })).body.thread.thread_id as string;
-    const p3 = (await call(mesh, bob.ctx, "propose_goal", { goal: "to cancel", participant_x_user_ids: ["1"] })).body.thread.thread_id as string;
+    const p3 = (await call(mesh, alice.ctx, "propose_goal", { goal: "to cancel", participant_x_user_ids: ["2"] })).body.thread.thread_id as string;
     await fill(mesh, alice, threadId);
     while (!(await call(mesh, alice.ctx, "post_update", { thread_id: threadId, text: "s" })).isError);
     expect((await call(mesh, alice.ctx, "post_update", { thread_id: threadId, text: "s" })).body.error).toBe("quota_exceeded");

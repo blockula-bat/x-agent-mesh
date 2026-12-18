@@ -500,6 +500,12 @@ export class PostgresStore implements Store {
     return invite(res.rows[0])!;
   }
 
+  async getInviteById(id: string) {
+    if (!UUID_RE.test(id)) return null;
+    const res = await this.query("select * from mesh_invites where id = $1::uuid", [id]);
+    return invite(res.rows[0]);
+  }
+
   async getInviteByHash(tokenHash: string) {
     const res = await this.query("select * from mesh_invites where token_hash = $1", [tokenHash]);
     return invite(res.rows[0]);
@@ -595,8 +601,8 @@ export class PostgresStore implements Store {
   }
 
   async pruneVerifyTickets(beforeIso: string) {
-    const res = await this.query("delete from mesh_verify_tickets where expires_at <= $1::timestamptz returning ticket_hash", [beforeIso]);
-    return res.rows.length;
+    const res = await this.query("delete from mesh_verify_tickets where expires_at <= $1::timestamptz", [beforeIso]);
+    return res.rowCount ?? 0;
   }
 
   async putOAuthState(state: OAuthState, opts?: { maxPending?: number; nowIso?: string }) {
@@ -617,8 +623,8 @@ export class PostgresStore implements Store {
   }
 
   async pruneOAuthStates(beforeIso: string) {
-    const res = await this.query("delete from mesh_oauth_states where expires_at <= $1::timestamptz returning state_hash", [beforeIso]);
-    return res.rows.length;
+    const res = await this.query("delete from mesh_oauth_states where expires_at <= $1::timestamptz", [beforeIso]);
+    return res.rowCount ?? 0;
   }
 
   async putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }) {
@@ -636,13 +642,28 @@ export class PostgresStore implements Store {
     return mutualCache(res.rows[0]);
   }
 
+  async getMutualCaches(xUserIds: string[]) {
+    const out = new Map<string, MutualCacheEntry>();
+    const unique = [...new Set(xUserIds)];
+    if (unique.length === 0) return out;
+    const res = await this.query(
+      "select x_user_id, agent_id, ids, updated_at, expires_at from mesh_mutual_cache where x_user_id = any($1::text[])",
+      [unique],
+    );
+    for (const r of res.rows) {
+      const entry = mutualCache(r);
+      if (entry) out.set(entry.x_user_id, entry);
+    }
+    return out;
+  }
+
   async deleteMutualCache(xUserId: string) {
     await this.query("delete from mesh_mutual_cache where x_user_id = $1", [xUserId]);
   }
 
   async pruneMutualCache(beforeIso: string) {
-    const res = await this.query("delete from mesh_mutual_cache where expires_at <= $1::timestamptz returning x_user_id", [beforeIso]);
-    return res.rows.length;
+    const res = await this.query("delete from mesh_mutual_cache where expires_at <= $1::timestamptz", [beforeIso]);
+    return res.rowCount ?? 0;
   }
 
   async putLiveMutual(entry: LiveMutualEntry, opts?: { maxEntries?: number; nowIso?: string }) {
@@ -665,8 +686,8 @@ export class PostgresStore implements Store {
   }
 
   async pruneLiveMutuals(beforeIso: string) {
-    const res = await this.query("delete from mesh_live_mutuals where expires_at <= $1::timestamptz returning user_a", [beforeIso]);
-    return res.rows.length;
+    const res = await this.query("delete from mesh_live_mutuals where expires_at <= $1::timestamptz", [beforeIso]);
+    return res.rowCount ?? 0;
   }
 
   // ---- rate limits (high-frequency per-IP scopes in memory; security/quota scopes in Postgres) ----
@@ -717,8 +738,8 @@ export class PostgresStore implements Store {
         }
       }
     }
-    const res = await this.query("delete from mesh_rate_limits where expires_at <= $1 returning key", [Math.floor(nowMs)]);
-    return memPruned + res.rows.length;
+    const res = await this.query("delete from mesh_rate_limits where expires_at <= $1", [Math.floor(nowMs)]);
+    return memPruned + (res.rowCount ?? 0);
   }
 
   // ---- pruning & storage cap ----
@@ -733,11 +754,10 @@ export class PostgresStore implements Store {
       `delete from mesh_invites
         where (used_at is not null and used_at <= $1::timestamptz)
            or (revoked_at is not null and revoked_at <= $1::timestamptz)
-           or expires_at <= $1::timestamptz
-        returning id`,
+           or expires_at <= $1::timestamptz`,
       [beforeIso],
     );
-    return res.rows.length;
+    return res.rowCount ?? 0;
   }
 
   async pruneClosedThreads(beforeIso: string) {

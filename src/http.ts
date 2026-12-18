@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { isIP } from "node:net";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { agentCardFor, handleA2A, meshAgentCard, RPC } from "./a2a.js";
-import { LIMITS, normalizeOrigin, xOAuthConfigured } from "./config.js";
+import { LIMITS, normalizeOrigin, safeErrorMeta, xOAuthConfigured } from "./config.js";
 import { buildMcpServer, VERSION } from "./mcp.js";
 import { MeshError, sha256, UUID, type CallContext, type Mesh } from "./mesh.js";
 import { StoreError } from "./store.js";
@@ -174,6 +174,8 @@ async function handleMcp(mesh: Mesh, ctx: CallContext, req: IncomingMessage, res
     transport.close().catch(() => {});
     server.close().catch(() => {});
   });
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
   await server.connect(transport);
   await transport.handleRequest(req, res, body);
 }
@@ -447,7 +449,8 @@ export function createHttpServer(mesh: Mesh): Server {
         return json(res, 404, { error: "not_found" });
       } catch (e) {
         if (e instanceof ClientGone) return void res.destroy();
-        console.error("[x-agent-mesh] HTTP request failed");
+        const route = (req.url ?? "/").split("?")[0]?.replace(/^\/invite\/.+$/, "/invite/:token").replace(/^\/agents\/[^/]+/, "/agents/:handle") ?? "/";
+        console.error(`[x-agent-mesh] HTTP request failed (${req.method ?? "?"} ${route}): ${safeErrorMeta(e)}`);
         if (!res.headersSent) json(res, 500, { error: "internal" });
         else res.end();
       }
