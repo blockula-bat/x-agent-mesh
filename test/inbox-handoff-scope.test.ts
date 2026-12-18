@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { validateHandoff } from "../src/handoff.js";
 import { validateScope } from "../src/scope.js";
 import { handleA2A } from "../src/a2a.js";
-import { MemoryStore, SqliteStore } from "../src/store.js";
+import { MemoryStore, SqliteStore, threadBytes } from "../src/store.js";
 import { Mesh } from "../src/mesh.js";
 import { testConfig } from "../src/config.js";
 import { createPGliteHarness } from "./pglite-harness.js";
@@ -300,5 +300,150 @@ describe("store parity", () => {
     expect(a2.body.items[0].reasons).toContain("proposal_waiting_on_me");
     expect((await call(mesh, alice.ctx, "accept_goal", { thread_id: id, accept: true, scope_version: 2 })).body.thread.status).toBe("active");
     await h.close?.();
+  });
+});
+
+describe("review fixes (PR #14)", () => {
+  it("H1: a decline or leave after a counter-proposal never activates a thread with fewer than two participants", async () => {
+    {
+      const mesh = newMeshM();
+      const { alice, bob } = await trio(mesh);
+      const id = (await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2"] })).body.thread.thread_id;
+      expect((await call(mesh, alice.ctx, "counter_proposal", { thread_id: id, note: "c" })).isError).toBe(false);
+      expect((await call(mesh, bob.ctx, "accept_goal", { thread_id: id, accept: false })).body.thread.status).toBe("declined");
+    }
+    {
+      const mesh = newMeshM();
+      const { alice, bob } = await trio(mesh);
+      const id = (await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2"] })).body.thread.thread_id;
+      expect((await call(mesh, bob.ctx, "counter_proposal", { thread_id: id, note: "c" })).isError).toBe(false);
+      expect((await call(mesh, alice.ctx, "leave_thread", { thread_id: id })).body.thread.status).toBe("declined");
+    }
+    {
+      const { mesh, alice, bob, carol, threadId } = await proposed();
+      expect((await call(mesh, bob.ctx, "counter_proposal", { thread_id: threadId, note: "c" })).isError).toBe(false);
+      expect((await call(mesh, carol.ctx, "leave_thread", { thread_id: threadId })).body.thread.status).toBe("proposed");
+      expect((await call(mesh, alice.ctx, "leave_thread", { thread_id: threadId })).body.thread.status).toBe("declined");
+    }
+    {
+      const { mesh, alice, bob, carol, threadId } = await proposed();
+      expect((await call(mesh, alice.ctx, "counter_proposal", { thread_id: threadId, note: "c" })).isError).toBe(false);
+      expect((await call(mesh, bob.ctx, "accept_goal", { thread_id: threadId, accept: false })).body.thread.status).toBe("proposed");
+      expect((await call(mesh, carol.ctx, "accept_goal", { thread_id: threadId, accept: false })).body.thread.status).toBe("declined");
+    }
+    {
+      const { mesh, alice, bob, carol, threadId } = await proposed();
+      await call(mesh, carol.ctx, "counter_proposal", { thread_id: threadId, note: "c" });
+      expect((await call(mesh, bob.ctx, "accept_goal", { thread_id: threadId, accept: false })).body.thread.status).toBe("proposed");
+      expect((await call(mesh, alice.ctx, "accept_goal", { thread_id: threadId, accept: true })).body.thread.status).toBe("active");
+    }
+  });
+
+  it("M1: A2A rejects a present but invalid metadata.scope_version", async () => {
+    const mesh = newMeshM();
+    const { alice, bob } = await trio(mesh);
+    const id = (await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2"] })).body.thread.thread_id;
+    await call(mesh, bob.ctx, "counter_proposal", { thread_id: id, note: "c" });
+    let n = 0;
+    for (const sv of ["1", 0, -1, 1.5] as unknown[]) {
+      const r = await handleA2A(mesh, alice.ctx, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "message/send", params: { message: { role: "agent", taskId: id, parts: [{ kind: "text", text: "ok" }], messageId: "sv" + n++, metadata: { accept: true, scope_version: sv } } } }));
+      expect((r.body as any).error?.code, JSON.stringify(sv)).toBe(-32602);
+    }
+    expect((await mesh.store.getThread(id))!.status).toBe("proposed");
+    const stale = await handleA2A(mesh, alice.ctx, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "message/send", params: { message: { role: "agent", taskId: id, parts: [{ kind: "text", text: "ok" }], messageId: "ok1", metadata: { accept: true, scope_version: 1 } } } }));
+    expect(JSON.stringify((stale.body as any).error)).toMatch(/Stale/);
+  });
+
+  it("M2: another participant's post_update echoing a payment_draft_response does not hide the payee's draft", async () => {
+    const mesh = newMeshM();
+    const t = await activeThread(mesh);
+    const d = await call(mesh, t.alice.ctx, "propose_payment", { thread_id: t.threadId, to_x_handle: "bob", amount: 1, currency: "USD", memo: "test" });
+    const draftId = d.body.draft.draft_id;
+    const e = await call(mesh, t.alice.ctx, "post_update", { thread_id: t.threadId, text: "echo", data: { type: "payment_draft_response", draft_id: draftId } });
+    expect(e.isError, JSON.stringify(e.body)).toBe(false);
+    const b = await call(mesh, t.bob.ctx, "inbox", {});
+    expect(b.body.items.find((i: any) => i.thread_id === t.threadId)?.reasons).toContain("payment_draft_for_me");
+    await call(mesh, t.bob.ctx, "respond_payment_draft", { thread_id: t.threadId, draft_id: draftId, decision: "reject" });
+    await call(mesh, t.bob.ctx, "inbox", { mark_seen: true });
+    expect((await call(mesh, t.bob.ctx, "inbox", {})).body.items.flatMap((i: any) => i.reasons)).not.toContain("payment_draft_for_me");
+  });
+
+  it("M3: concurrent counter-proposals without message_id are not collapsed into one", async () => {
+    const { mesh, threadId } = await proposed();
+    const b = (await mesh.store.getAgentByXUserId("2"))!;
+    const c = (await mesh.store.getAgentByXUserId("3"))!;
+    const rs = await Promise.allSettled([mesh.counter(b, threadId, { note: "from bob" }), mesh.counter(c, threadId, { note: "from carol" })]);
+    expect(rs.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    const ids = rs.map((r) => (r as PromiseFulfilledResult<any>).value.message.id);
+    expect(new Set(ids).size).toBe(2);
+    expect((await mesh.store.getThread(threadId))!.counter_count).toBe(2);
+
+    const { mesh: m2, threadId: id2 } = await proposed();
+    const b2 = (await m2.store.getAgentByXUserId("2"))!;
+    const rs2 = await Promise.allSettled([m2.counter(b2, id2, { note: "one" }), m2.counter(b2, id2, { note: "two" })]);
+    expect(rs2.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    const ids2 = rs2.map((r) => (r as PromiseFulfilledResult<any>).value.message.id);
+    expect(new Set(ids2).size).toBe(2);
+    expect((await m2.store.getThread(id2))!.counter_count).toBe(2);
+  });
+
+  it("M4: an unanswered payment draft older than the 200-message inbox window is still reported, with truncation flagged", async () => {
+    const mesh = newMeshM();
+    const t = await activeThread(mesh);
+    const d = await call(mesh, t.alice.ctx, "propose_payment", { thread_id: t.threadId, to_x_handle: "bob", amount: 1, currency: "USD", memo: "test" });
+    expect(d.isError).toBe(false);
+    const bulk = async (prefix: string) => {
+      for (let i = 0; i < 205; i++) {
+        await mesh.store.insertMessage({ thread_id: t.threadId, from_x_user_id: "1", kind: "update", needs_human: false, message: { role: "agent", parts: [{ kind: "text", text: prefix + i }], messageId: prefix + i } });
+      }
+    };
+    await bulk("bulk");
+    const b = await call(mesh, t.bob.ctx, "inbox", {});
+    const item = b.body.items.find((i: any) => i.thread_id === t.threadId);
+    expect(item?.reasons).toContain("payment_draft_for_me");
+    expect(item?.messages_truncated).toBe(true);
+    expect(b.body.truncated).toBe(true);
+    expect(typeof b.body.scanned_threads).toBe("number");
+    await call(mesh, t.bob.ctx, "respond_payment_draft", { thread_id: t.threadId, draft_id: d.body.draft.draft_id, decision: "accept" });
+    await bulk("more");
+    await call(mesh, t.bob.ctx, "inbox", { mark_seen: true });
+    const b2 = await call(mesh, t.bob.ctx, "inbox", {});
+    expect(b2.body.items.flatMap((i: any) => i.reasons)).not.toContain("payment_draft_for_me");
+  });
+
+  it("L1: MCP rejects unknown keys in handoff", async () => {
+    const mesh = newMeshM();
+    const { alice } = await trio(mesh);
+    const r = await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2"], handoff: { kind: "repo", url: "https://github.com/a/b", extra: 1 } });
+    expect(r.isError).toBe(true);
+  });
+
+  it("L2: posting a message bumps the thread's updated_at", async () => {
+    const mesh = newMeshM();
+    const t = await activeThread(mesh);
+    const before = (await mesh.store.getThread(t.threadId))!.updated_at;
+    await call(mesh, t.bob.ctx, "post_update", { thread_id: t.threadId, text: "hi" });
+    expect((await mesh.store.getThread(t.threadId))!.updated_at > before).toBe(true);
+    const clean = await call(mesh, t.bob.ctx, "inbox", {});
+    expect(clean.body.truncated).toBeUndefined();
+    expect(clean.body.scanned_threads).toBeGreaterThan(0);
+  });
+
+  it("L3: hex-letter domains are allowed for kind other, numeric-looking hosts are not", () => {
+    expect(validateHandoff({ kind: "other", url: "https://cafe.ac/x" }).url).toBe("https://cafe.ac/x");
+    expect(validateHandoff({ kind: "other", url: "https://bbc.de/x" }).url).toBe("https://bbc.de/x");
+    for (const u of ["https://127.1/x", "https://0x7f.1/x", "https://2130706433/x"]) {
+      expect(() => validateHandoff({ kind: "other", url: u }), u).toThrow();
+    }
+  });
+
+  it("L4: thread byte accounting includes thread-level scope and handoff", async () => {
+    const mesh = newMeshM();
+    const { alice } = await trio(mesh);
+    const p = await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2"], scope: { deliverables: ["Landing page"] }, handoff: { kind: "repo", url: "https://github.com/a/b" } });
+    const t = (await mesh.store.getThread(p.body.thread.thread_id))!;
+    expect(t.scope).toBeTruthy();
+    expect(t.handoff).toBeTruthy();
+    expect(threadBytes(t)).toBe(threadBytes({ goal: t.goal, participants: t.participants }) + Buffer.byteLength(JSON.stringify(t.scope)) + Buffer.byteLength(JSON.stringify(t.handoff)));
   });
 });

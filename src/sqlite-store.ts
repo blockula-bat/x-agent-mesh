@@ -177,7 +177,7 @@ export interface UsageSummary {
 }
 
 /** The size of a row as store-shared.ts defines it (threadBytes / messageBytes), computed by SQLite from what it stored. */
-const THREAD_BYTES_SQL = `(octet_length(goal) + octet_length(participants) + ${THREAD_OVERHEAD_BYTES})`;
+const THREAD_BYTES_SQL = `(octet_length(goal) + octet_length(participants) + coalesce(octet_length(scope), 0) + coalesce(octet_length(handoff), 0) + ${THREAD_OVERHEAD_BYTES})`;
 const MESSAGE_BYTES_SQL = `(octet_length(message) + ${MESSAGE_OVERHEAD_BYTES})`;
 
 /** One agent per handle, whatever its case. Created at start-up only when the existing rows allow it. */
@@ -366,9 +366,9 @@ export class SqliteStore implements Store {
           this.db.exec(`create unique index if not exists mesh_messages_id_uniq
             on mesh_messages(thread_id, from_x_user_id, json_extract(message, '$.messageId')) where legacy_duplicate = 0`);
         }
+        const bad = this.all("pragma foreign_key_check(mesh_messages)");
+        if (bad.length) throw new Error("mesh_messages rebuild broke a foreign key.");
       });
-      const bad = this.all("pragma foreign_key_check(mesh_messages)");
-      if (bad.length) throw new Error("mesh_messages rebuild broke a foreign key.");
     } finally {
       this.db.exec("pragma foreign_keys = ON");
     }
@@ -833,9 +833,8 @@ export class SqliteStore implements Store {
       for (const [user, version] of Object.entries(change.versions ?? {})) {
         if (this.get("select updated_at from mesh_agents where x_user_id = ?", user)?.updated_at !== version) throw staleAgent();
       }
-      const t = Object.keys(change.patch).length
-        ? this.patchThread(m.thread_id, change.patch, change.expected)
-        : thread(this.get("select * from mesh_threads where id = ? and updated_at = ?", m.thread_id, change.expected));
+      // Every new message bumps updated_at, so threads with fresh messages sort as recently updated.
+      const t = this.patchThread(m.thread_id, change.patch, change.expected);
       if (!t) throw staleThread();
       state = JSON.stringify(threadState(t));
     }

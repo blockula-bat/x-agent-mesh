@@ -125,7 +125,7 @@ begin
       return jsonb_build_object('total_used_bytes', total_used);
     end if;
   end if;
-  if p_patch <> '{}'::jsonb then
+  -- Every new message bumps updated_at (even when the patch is empty), so threads with fresh messages sort as recently updated.
     update public.mesh_threads set
       status = coalesce(p_patch->>'status', status),
       accepted_by = case when p_patch ? 'accepted_by' then array(select jsonb_array_elements_text(p_patch->'accepted_by')) else accepted_by end,
@@ -137,7 +137,6 @@ begin
       counter_count = coalesce((p_patch->>'counter_count')::integer, counter_count),
       updated_at = greatest(clock_timestamp(), t.updated_at + interval '1 microsecond')
     where id = t.id returning * into t;
-  end if;
   select greatest(clock_timestamp(), max(created_at) + interval '1 microsecond') into delivered_at
     from public.mesh_messages where thread_id = t.id;
   insert into public.mesh_messages(id, thread_id, from_x_user_id, kind, message, needs_human, created_at, result_state)

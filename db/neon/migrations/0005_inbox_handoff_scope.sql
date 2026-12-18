@@ -214,7 +214,8 @@ begin
     end if;
   end if;
 
-  if has_transition and p_patch is not null and p_patch <> '{}'::jsonb then
+  -- Every new message bumps updated_at (even when the patch is empty), so threads with fresh messages sort as recently updated.
+  if has_transition then
     update mesh_threads
        set status = coalesce(p_patch->>'status', status),
            accepted_by = case when p_patch ? 'accepted_by' then array(select jsonb_array_elements_text(p_patch->'accepted_by')) else accepted_by end,

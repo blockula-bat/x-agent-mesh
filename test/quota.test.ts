@@ -461,7 +461,8 @@ describe.each([
     expect(payment.body.error).toBe("quota_exceeded");
 
     expect(await snapshot(store, threadId)).toEqual(full);
-    expect(full.thread).toEqual(before.thread); // still active, not input_required
+    // Small posts that fit bump updated_at; nothing else about the thread changes.
+    expect({ ...full.thread, updated_at: undefined }).toEqual({ ...before.thread, updated_at: undefined }); // still active, not input_required
     expect(full.aliceThreads).toBe(1);
     expect((await store.listThreadsFor("3")).length).toBe(0);
   });
@@ -520,9 +521,10 @@ describe.each([
 
   it("the reserve is bounded: control records stop at quota + 64 KB", async () => {
     const { store, mesh, alice, bob, threadId } = await setup();
+    // Alice initiates, so she may cancel it over A2A (initiator-only).
+    const p = (await call(mesh, alice.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["2", "3"] })).body.thread.thread_id as string;
     await fill(mesh, alice, threadId);
     // A proposed thread can be accepted again and again by the same agent; each stores a record.
-    const p = (await call(mesh, bob.ctx, "propose_goal", { goal: "g", participant_x_user_ids: ["1", "3"] })).body.thread.thread_id as string;
     let accepted = 0;
     let refused: any = null;
     for (let i = 0; i < 1000 && !refused; i++) {

@@ -1336,7 +1336,8 @@ export class Mesh {
     const delivery = await this.deliver(self, threadId, {
       messageId: input.messageId,
       kind: "counter",
-      body: { messageId: input.messageId },
+      // In-flight dedupe key only: without a messageId, concurrent counters must not collapse into one.
+      body: { messageId: input.messageId ?? randomUUID() },
       cost: bytes,
       control: false,
       buildBody: (t) => {
@@ -1367,11 +1368,12 @@ export class Mesh {
         accepted_by: [self.x_user_id],
       };
     });
+    // Re-read so goal/scope are current even on replay (the delivery receipt carries the pre-counter thread).
+    const current = await this.thread(self, threadId);
     if (!delivery.replayed) {
-      await this.notifyThread(self, delivery.thread, { event: "message.created", message: delivery.message });
+      await this.notifyThread(self, current, { event: "message.created", message: delivery.message });
     }
-    // Re-read so goal/scope are current even on replay.
-    return { thread: await this.thread(self, threadId), message: delivery.message };
+    return { thread: current, message: delivery.message };
   }
 
   /**
@@ -1381,7 +1383,7 @@ export class Mesh {
   async inbox(
     self: Agent,
     opts: { since?: string; limit?: number; markSeen?: boolean } = {},
-  ): Promise<{ items: Record<string, unknown>[]; marked_seen: boolean; scanned_threads: number }> {
+  ): Promise<{ items: Record<string, unknown>[]; marked_seen: boolean; scanned_threads: number; truncated: boolean }> {
     let sinceMs: number | undefined;
     if (opts.since !== undefined) {
       const ms = Date.parse(opts.since);
@@ -1394,21 +1396,30 @@ export class Mesh {
     // Scan the caller's most recently updated threads (bounded), page by page.
     const threads: Thread[] = [];
     let cursor: { updated_at: string; id: string } | undefined;
-    while (threads.length < LIMITS.inboxScanMax) {
+    let exhausted = false;
+    while (threads.length <= LIMITS.inboxScanMax) {
       const page = await this.store.listThreadsFor(self.x_user_id, undefined, { limit: 100, cursor });
       threads.push(...page.filter((t) => participates(t, self.x_user_id)));
-      if (page.length < 100) break;
+      if (page.length < 100) {
+        exhausted = true;
+        break;
+      }
       const last = page[page.length - 1]!;
       cursor = { updated_at: last.updated_at, id: last.id };
     }
     const scan = threads.slice(0, LIMITS.inboxScanMax);
+    // True when older threads (or, per item, older messages) were not examined.
+    let truncated = !exhausted || threads.length > LIMITS.inboxScanMax;
     const seen = await this.store.getSeen(self.x_user_id, scan.map((t) => t.id));
     const me = self.x_user_id;
     const items: { at: number; thread: Thread; latest: StoredMessage | undefined; item: Record<string, unknown> }[] = [];
 
     for (const t of scan) {
       if (["completed", "declined", "canceled"].includes(t.status)) continue;
-      const msgs = await this.store.listMessages(t.id, LIMITS.inboxMessagesMax);
+      const window = await this.store.listMessages(t.id, LIMITS.inboxMessagesMax + 1);
+      const messagesTruncated = window.length > LIMITS.inboxMessagesMax;
+      const msgs = messagesTruncated ? window.slice(1) : window;
+      if (messagesTruncated) truncated = true;
       const latest = msgs[msgs.length - 1];
       const latestAt = latest?.created_at ?? t.updated_at;
       if (sinceMs !== undefined && Date.parse(t.updated_at) < sinceMs && Date.parse(latestAt) < sinceMs) continue;
@@ -1422,12 +1433,16 @@ export class Mesh {
 
       if (t.status === "input_required") reasons.push("needs_human");
 
-      // A payment draft addressed to me with no response from me yet.
+      // A payment draft addressed to me with no response from me yet. Payment messages are read
+      // separately, without the message window, so older unanswered drafts are never hidden.
+      const payMsgs = messagesTruncated ? await this.paymentMessages(t.id) : msgs.filter((m) => m.kind === "payment_draft");
       const responded = new Set<string>();
-      for (const m of msgs) {
+      for (const m of payMsgs) {
+        // Only the payee's own response counts; anyone could echo this shape in an ordinary update.
+        if (m.from_x_user_id !== me || m.kind !== "payment_draft") continue;
         for (const d of dataPartsOf(m)) if (d.type === "payment_draft_response" && typeof d.draft_id === "string") responded.add(d.draft_id);
       }
-      const draftForMe = msgs.some((m) => {
+      const draftForMe = payMsgs.some((m) => {
         if (m.kind !== "payment_draft" || m.from_x_user_id === me) return false;
         return dataPartsOf(m).some((d) => d.type === "payment_draft" && d.to_x_user_id === me) && !responded.has(m.id);
       });
@@ -1451,6 +1466,7 @@ export class Mesh {
           untrusted_preview: clean(preview, LIMITS.inboxPreview),
           needs_human: t.status === "input_required",
           scope_version: scopeVersionOf(t),
+          ...(messagesTruncated ? { messages_truncated: true } : {}),
         },
       });
     }
@@ -1461,9 +1477,22 @@ export class Mesh {
         await this.store.markSeen(me, [it.thread.id], it.latest?.created_at ?? it.thread.updated_at);
       }
     }
-    return { items: page.map((i) => i.item), marked_seen: opts.markSeen === true, scanned_threads: scan.length };
+    return { items: page.map((i) => i.item), marked_seen: opts.markSeen === true, scanned_threads: scan.length, truncated };
   }
 
+
+  /** Every payment_draft message of a thread (drafts and responses), paged by cursor. */
+  private async paymentMessages(threadId: string): Promise<StoredMessage[]> {
+    const out: StoredMessage[] = [];
+    let before: MessageCursor | undefined;
+    for (;;) {
+      const page = await this.store.listMessages(threadId, 500, undefined, before);
+      out.push(...page.filter((m) => m.kind === "payment_draft"));
+      if (page.length < 500) break;
+      before = { created_at: page[0]!.created_at, id: page[0]!.id };
+    }
+    return out;
+  }
 
   async cancel(self: Agent, threadId: string, opts: { initiatorOnly?: boolean } = {}): Promise<Thread> {
     // Never charged to the write budget, and allowed into the quota's reserve: an agent that is

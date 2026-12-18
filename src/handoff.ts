@@ -75,7 +75,9 @@ export function validateHandoff(raw: unknown): Handoff {
   } else {
     if (!host.includes(".")) throw new HandoffError("handoff.url host is not allowed.");
     // Numeric-looking hosts (e.g. 0x7f.1, 127.1) are rejected outright rather than guessed at.
-    if (/^[0-9a-fx.]+$/.test(host)) throw new HandoffError("handoff.url host is not allowed.");
+    // Only the final label decides: a numeric (or 0x-hex) TLD means an IPv4-looking host such as 127.1 or 0x7f.1.
+    const tld = host.slice(host.lastIndexOf(".") + 1);
+    if (/^(?:[0-9]+|0x[0-9a-f]*)$/.test(tld)) throw new HandoffError("handoff.url host is not allowed.");
     if (kind !== "other" && !hostAllowed(host, HANDOFF_HOSTS[kind])) {
       throw new HandoffError(`handoff.url for kind ${kind} must be on ${HANDOFF_HOSTS[kind].join(" or ")} (or a subdomain).`);
     }

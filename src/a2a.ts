@@ -7,7 +7,7 @@
 import { z } from "zod";
 import { LIMITS, safeErrorMeta } from "./config.js";
 import { decodeMessageCursor, Mesh, MeshError, messageContent, scopeVersionOf, type CallContext } from "./mesh.js";
-import { HANDOFF_PART, handoffOf, handoffPart, isHandoffPart, untrustedHandoff, validateHandoff, HandoffError, type Handoff } from "./handoff.js";
+import { handoffOf, handoffPart, isHandoffPart, untrustedHandoff, validateHandoff, HandoffError, type Handoff } from "./handoff.js";
 import { untrustedScope } from "./scope.js";
 import type { Agent, StoredMessage, Thread, ThreadStatus } from "./store.js";
 import { clean, UNTRUSTED_NOTE } from "./untrusted.js";
@@ -278,8 +278,15 @@ async function send(mesh: Mesh, self: Agent, params: unknown) {
     if (!textOf) throw new RpcError(RPC.invalidParams, "Invalid params", "a message needs a non-empty text part");
     if (textOf.length > LIMITS.text) throw new RpcError(RPC.invalidParams, "Invalid params", `message text is at most ${LIMITS.text} characters`);
   }
+  let scopeVersion: number | undefined;
+  if (typeof md.accept === "boolean" && md.scope_version !== undefined) {
+    if (typeof md.scope_version !== "number" || !Number.isInteger(md.scope_version) || md.scope_version < 1) {
+      throw new RpcError(RPC.invalidParams, "Invalid params", "metadata.scope_version must be an integer >= 1");
+    }
+    scopeVersion = md.scope_version;
+  }
   const { thread, message } = typeof md.accept === "boolean"
-    ? await mesh.respond(self, threadId, md.accept, m.messageId, typeof md.scope_version === "number" ? md.scope_version : undefined)
+    ? await mesh.respond(self, threadId, md.accept, m.messageId, scopeVersion)
     : await mesh.post(self, threadId, { text: textOf, data: dataParts[0], needsHuman: md.needs_human === true, role: m.role, messageId: m.messageId, handoff });
   // Bound replies to the original delivery, even after other participants continue the thread.
   if (message.kind === "decline" || historyLength === 0) return toTask(thread, []);

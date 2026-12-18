@@ -65,7 +65,7 @@ const words = (max: number) => z.string().min(1).max(max).refine((s) => s.trim()
 const STATUSES = ["proposed", "active", "input_required", "completed", "declined", "canceled"] as const;
 /** Shape only; the mesh validates scheme, credentials, host allowlist and lengths (src/handoff.ts). */
 const handoffArg = z
-  .object({
+  .strictObject({
     kind: z.enum(HANDOFF_KINDS).describe("grok_build_project | grok_build_app | repo | other"),
     url: z.string().min(1).max(500).describe("https:// URL, no credentials. Typed kinds must be on cursor.com, grok.bot, github.com, gitlab.com or codeberg.org (or a subdomain)"),
     label: z.string().max(120).optional(),
@@ -306,7 +306,14 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
     async (a) => {
       const self = await mesh.auth(ctx);
       const r = await mesh.inbox(self, { since: a.since, limit: a.limit, markSeen: a.mark_seen });
-      return { items: r.items, count: r.items.length, marked_seen: r.marked_seen, note: UNTRUSTED_NOTE };
+      return {
+        items: r.items,
+        count: r.items.length,
+        marked_seen: r.marked_seen,
+        scanned_threads: r.scanned_threads,
+        ...(r.truncated ? { truncated: true } : {}),
+        note: UNTRUSTED_NOTE,
+      };
     },
   );
 

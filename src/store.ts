@@ -119,10 +119,17 @@ export function participation(t: Thread, id: string, decision: "accept" | "decli
   const declined_by = decision === "decline" ? [...t.declined_by, id] : t.declined_by;
   const left_by = decision === "leave" ? [...t.left_by, id] : t.left_by;
   const countered = (t.counter_count ?? 0) > 0;
-  const remaining = t.participants.filter((p) => (countered || p !== t.proposer_x_user_id) && !declined_by.includes(p) && !left_by.includes(p));
+  const status0 = t.status;
+  // Participants still in the thread.
+  const active = t.participants.filter((p) => !declined_by.includes(p) && !left_by.includes(p));
+  // Before any counter-proposal the proposer counts as agreed, and the thread closes only when no
+  // invitee remains. Afterwards everyone still in (the proposer too) must agree to the new terms,
+  // so fewer than two participants left means nobody is left to agree: close it.
+  const required = countered ? active : active.filter((p) => p !== t.proposer_x_user_id);
+  const open = status0 === "active" || status0 === "proposed" || status0 === "input_required";
   let status = t.status;
-  if (!remaining.length && (status === "active" || status === "proposed" || status === "input_required")) status = "declined";
-  else if (status === "proposed" && remaining.every((p) => accepted_by.includes(p))) status = "active";
+  if (open && (countered ? active.length < 2 : required.length === 0)) status = "declined";
+  else if (status === "proposed" && required.every((p) => accepted_by.includes(p))) status = "active";
   return { accepted_by, declined_by, left_by, status };
 }
 
@@ -464,7 +471,8 @@ export class MemoryStore implements Store {
     }
     if (change && change.expected !== t?.updated_at) throw staleThread();
     this.count(m.from_x_user_id, messageBytes(m.message), opts);
-    if (change && t && Object.keys(change.patch).length) Object.assign(t, clone(change.patch), { updated_at: this.stamp() });
+    // Every new message bumps updated_at, so threads with fresh messages sort as recently updated.
+    if (change && t) Object.assign(t, clone(change.patch), { updated_at: this.stamp() });
     const row: StoredMessage = { ...clone(m), id: m.id ?? randomUUID(), created_at: this.stamp() };
     if (change && t) row.result_state = clone(threadState(t));
     this.messages.push(row);
