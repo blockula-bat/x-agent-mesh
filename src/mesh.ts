@@ -3,7 +3,7 @@
 // state and hands text back to the calling agent, whose owner decides what happens next.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
-import { LIMITS, type MeshConfig } from "./config.js";
+import { LIMITS, safeErrorMeta, type MeshConfig } from "./config.js";
 import { StoredLimiter } from "./ratelimit.js";
 import { ISO_TIMESTAMP, normalizeIsoUtc, sameHash, UUID_RE } from "./store-shared.js";
 import { messageBytes, participation, SqliteStore, StoreError, threadBytes, type Agent, type AgentCapabilities, type AgentPatch, type Invite, type MessageCursor, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
@@ -473,7 +473,9 @@ export class Mesh {
       throw new MeshError("invalid", e instanceof Error ? e.message : "Invalid webhook URL.");
     }
     const secret = generateWebhookSecret();
-    await this.stored(self, () => this.store.updateAgent(self.x_user_id, { webhook_url: safeUrl, webhook_secret: secret }, self.updated_at));
+    // Encrypt webhook_secret at rest with AES-256-GCM (AAD: v1:webhook:<x_user_id>) when X_TOKEN_ENCRYPTION_KEY is configured.
+    const storedSecret = this.xauth.encryptToken(secret, `webhook:${self.x_user_id}`) ?? secret;
+    await this.stored(self, () => this.store.updateAgent(self.x_user_id, { webhook_url: safeUrl, webhook_secret: storedSecret }, self.updated_at));
     return {
       webhook_url: safeUrl,
       webhook_secret: secret,
@@ -489,8 +491,12 @@ export class Mesh {
     const timestamp = new Date(this.now()).toISOString();
     for (const target of agents) {
       if (target.ban_reason || !target.webhook_url || !target.webhook_secret) continue;
+      const secret = target.webhook_secret.startsWith("v1:")
+        ? this.xauth.decryptToken(target.webhook_secret, `webhook:${target.x_user_id}`)
+        : target.webhook_secret;
+      if (!secret) continue;
       this.webhooks.enqueue(
-        { url: target.webhook_url, secret: target.webhook_secret },
+        { url: target.webhook_url, secret, agentKey: target.x_user_id },
         {
           event: opts.event,
           timestamp,
@@ -571,7 +577,7 @@ export class Mesh {
       }
       case "revoke-key":
         await this.audit(ctx, "agent.revoke-key", a.id);
-        if (!a.ban_reason) await update({ api_key_hash: null, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null });
+        if (!a.ban_reason) await update({ api_key_hash: null, webhook_url: null, webhook_secret: null, x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null });
         break;
       case "unlink-x":
         await this.audit(ctx, "agent.unlink-x", a.id);
@@ -640,8 +646,8 @@ export class Mesh {
         if (pruning) return;
         pruning = true;
         void this.prune()
-          .catch(() => {
-            console.error("[x-agent-mesh] periodic prune failed");
+          .catch((e) => {
+            console.error(`[x-agent-mesh] periodic prune failed: ${safeErrorMeta(e)}`);
           })
           .finally(() => {
             pruning = false;
@@ -658,8 +664,8 @@ export class Mesh {
           try {
             const snap = store.snapshot(dir, this.cfg.snapshot.retention, this.now());
             console.error(`[x-agent-mesh] sqlite snapshot: ${snap.filename} (${Math.ceil(snap.bytes / 1024)} KB, pruned ${snap.pruned})`);
-          } catch {
-            console.error("[x-agent-mesh] periodic sqlite snapshot failed");
+          } catch (e) {
+            console.error(`[x-agent-mesh] periodic sqlite snapshot failed: ${safeErrorMeta(e)}`);
           }
         }, Math.min(this.cfg.snapshot.intervalMs, MAX_TIMER_MS));
         timer.unref();
@@ -733,7 +739,7 @@ export class Mesh {
     await this.audit(ctx, "invite.revoke", id);
     const row = await this.store.revokeInvite(id, new Date(this.now()).toISOString());
     if (!row) {
-      const known = (await this.store.listInvites()).find((i) => i.id === id);
+      const known = await this.store.getInviteById(id);
       if (!known) throw new MeshError("not_found", "No such invite.");
       throw new MeshError("conflict", "This invite is already " + this.inviteStatus(known) + ".");
     }
@@ -806,10 +812,11 @@ export class Mesh {
       );
     // Both budgets are looked at before either is charged: an agent that is over its own budget
     // must not be able to drain its address's budget (shared with other agents) by retrying.
-    const wait = Math.max(
-      await this.mutualLimiter.peek(self.id, fresh),
-      ip === undefined ? 0 : await this.mutualIpLimiter.peek(ip, fresh),
-    );
+    const [agentPeek, ipPeek] = await Promise.all([
+      this.mutualLimiter.peek(self.id, fresh),
+      ip === undefined ? Promise.resolve(0) : this.mutualIpLimiter.peek(ip, fresh),
+    ]);
+    const wait = Math.max(agentPeek, ipPeek);
     if (wait > 0) throw limited(wait);
     const agentWait = await this.mutualLimiter.take(self.id, fresh);
     if (agentWait > 0) throw limited(agentWait);
@@ -866,16 +873,37 @@ export class Mesh {
     const liveNotMutual: string[] = [];
     const fallbackIds: string[] = [];
     if (self.x_verified) {
+      const X_MUTUAL_CONCURRENCY = 4;
+      const isOutage = (res: Awaited<ReturnType<XAuth["checkMutualFollow"]>>) =>
+        res.status === "fallback" &&
+        (res.reason === "upstream_error" || res.reason === "forbidden" || res.reason === "unauthorized" || res.reason === "rate_limited");
+      // Parallel cache-only pre-pass resolves all cached pairs immediately; uncached pairs probe
+      // the first target to short-circuit on X outages, then fan out with bounded concurrency.
+      const results = await Promise.all(others.map((id) => this.xauth.checkMutualFollow(self, id, { cacheOnly: true })));
+      const uncached: number[] = [];
+      for (let i = 0; i < results.length; i++) {
+        if (results[i]!.status === "fallback") uncached.push(i);
+      }
       let xUnavailable = false;
-      for (const id of others) {
-        const res = await this.xauth.checkMutualFollow(self, id, xUnavailable ? { cacheOnly: true } : undefined);
-        if (res.status === "not_mutual") liveNotMutual.push(id);
-        else if (res.status === "fallback") {
-          fallbackIds.push(id);
-          if (res.reason === "upstream_error" || res.reason === "forbidden" || res.reason === "unauthorized" || res.reason === "rate_limited") {
-            xUnavailable = true;
+      if (uncached.length > 0) {
+        const firstIdx = uncached[0]!;
+        const firstRes = await this.xauth.checkMutualFollow(self, others[firstIdx]!);
+        results[firstIdx] = firstRes;
+        if (isOutage(firstRes)) xUnavailable = true;
+        for (let pos = 1; pos < uncached.length && !xUnavailable; pos += X_MUTUAL_CONCURRENCY) {
+          const batch = uncached.slice(pos, pos + X_MUTUAL_CONCURRENCY);
+          const batchRes = await Promise.all(batch.map((idx) => this.xauth.checkMutualFollow(self, others[idx]!)));
+          for (let j = 0; j < batchRes.length; j++) {
+            const res = batchRes[j]!;
+            results[batch[j]!] = res;
+            if (isOutage(res)) xUnavailable = true;
           }
         }
+      }
+      for (let i = 0; i < others.length; i++) {
+        const res = results[i]!;
+        if (res.status === "not_mutual") liveNotMutual.push(others[i]!);
+        else if (res.status === "fallback") fallbackIds.push(others[i]!);
       }
       if (liveNotMutual.length) {
         throw new MeshError("forbidden", `Mutual-follow check failed: X reports you and participant(s) ${liveNotMutual.join(", ")} are not mutual followers.`);
@@ -902,11 +930,16 @@ export class Mesh {
     // list, verify it includes the caller.
     if (self.x_verified && fallbackIds.length > 0) {
       const fallbackSet = new Set(fallbackIds);
+      const verifiedTargets = agents.filter((t) => t.x_verified && fallbackSet.has(t.x_user_id));
+      const caches = verifiedTargets.length > 0 ? await this.store.getMutualCaches(verifiedTargets.map((t) => t.x_user_id)) : new Map();
+      const nowMs = this.now();
       const disagreed: string[] = [];
-      for (const target of agents) {
-        if (!target.x_verified || !fallbackSet.has(target.x_user_id)) continue;
-        const targetMutuals = await this.rememberedMutuals(target);
-        if (targetMutuals !== null && !targetMutuals.has(self.x_user_id)) {
+      for (const target of verifiedTargets) {
+        const entry = caches.get(target.x_user_id);
+        // Same validity rules as rememberedMutuals(): the entry must belong to this agent row and not be past expiry.
+        if (!entry || entry.agent_id !== target.id) continue;
+        if (Date.parse(entry.expires_at) < nowMs) continue;
+        if (!entry.ids.includes(self.x_user_id)) {
           disagreed.push(target.x_user_id);
         }
       }

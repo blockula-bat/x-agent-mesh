@@ -22,23 +22,46 @@ server.listen(port, host, () => {
   console.error(`[x-agent-mesh] X OAuth: ${xOAuthConfigured(cfg) ? `configured (callback ${cfg.xOAuth.redirectUri})` : "DISABLED (X_CLIENT_ID / X_CLIENT_SECRET not set): agents cannot be verified"}${cfg.requireVerified ? "; MESH_REQUIRE_VERIFIED=1, so unverified agents are hidden and cannot propose" : ""}`);
 });
 
+const SHUTDOWN_TIMEOUT_MS = 3000;
+const WEBHOOK_FLUSH_TIMEOUT_MS = 2500;
+let shuttingDown = false;
+
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     stopMaintenance();
+    setTimeout(() => process.exit(0), SHUTDOWN_TIMEOUT_MS).unref();
     server.close(() => {
-      if (mesh.store instanceof SqliteStore) {
+      void (async () => {
         try {
-          mesh.store.close();
+          let timer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            mesh.webhooks.flush(),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, WEBHOOK_FLUSH_TIMEOUT_MS);
+              timer.unref();
+            }),
+          ]).finally(() => {
+            if (timer) clearTimeout(timer);
+          });
         } catch {
           /* ignore */
         }
-        process.exit(0);
-      } else if (mesh.store instanceof PostgresStore) {
-        void mesh.store.close().catch(() => {}).finally(() => process.exit(0));
-      } else {
-        process.exit(0);
-      }
+        if (mesh.store instanceof SqliteStore) {
+          try {
+            mesh.store.close();
+          } catch {
+            /* ignore */
+          }
+          process.exit(0);
+        } else if (mesh.store instanceof PostgresStore) {
+          await mesh.store.close().catch(() => {});
+          process.exit(0);
+        } else {
+          process.exit(0);
+        }
+      })();
     });
-    setTimeout(() => process.exit(0), 3000).unref();
   });
 }

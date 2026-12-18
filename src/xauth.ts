@@ -366,6 +366,7 @@ export class XAuth {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!tokenRes.ok) {
+      await tokenRes.body?.cancel().catch(() => {});
       console.error(`[x-agent-mesh] X token endpoint answered HTTP ${tokenRes.status}`); // status only: the body is never read
       throw new AuthFailure(502, `X did not accept the sign-in (token endpoint answered HTTP ${tokenRes.status}). Start again; if it keeps happening, the mesh operator should check the X app's client id, secret and callback URL.`);
     }
@@ -384,6 +385,7 @@ export class XAuth {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!meRes.ok) {
+      await meRes.body?.cancel().catch(() => {});
       console.error(`[x-agent-mesh] X users/me answered HTTP ${meRes.status}`);
       throw new AuthFailure(502, `X did not return the signed-in account (HTTP ${meRes.status}). Try again in a minute.`);
     }
@@ -482,10 +484,11 @@ export class XAuth {
     if (this.isFollowsBackedOff(self.id, nowMs)) {
       return { kind: "fallback", reason: "rate_limited" };
     }
-    const wait = Math.max(
-      await this.followsAgentLimiter.peek(self.id),
-      await this.followsGlobalLimiter.peek("global"),
-    );
+    const [agentPeek, globalPeek] = await Promise.all([
+      this.followsAgentLimiter.peek(self.id),
+      this.followsGlobalLimiter.peek("global"),
+    ]);
+    const wait = Math.max(agentPeek, globalPeek);
     if (wait > 0) return { kind: "fallback", reason: "rate_limited" };
     if ((await this.followsAgentLimiter.take(self.id)) > 0) return { kind: "fallback", reason: "rate_limited" };
     if ((await this.followsGlobalLimiter.take("global")) > 0) {
@@ -507,33 +510,34 @@ export class XAuth {
       return { kind: "fallback", reason: "upstream_error" };
     }
 
-    if (res.status === 401) {
-      console.error("[x-agent-mesh] X connection_status lookup answered HTTP 401");
-      // Clear revoked/expired token best-effort (guarded by updated_at) so we do not keep retrying it,
-      // and keep `self.updated_at` in sync so the fallback proposal does not trip stale_agent.
-      const cleared = await this.store
-        .updateAgent(self.x_user_id, { x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null }, self.updated_at)
-        .catch(() => null);
-      if (cleared) {
-        self.x_oauth_token_enc = null;
-        self.x_oauth_scopes = null;
-        self.x_oauth_expires_at = null;
-        self.updated_at = cleared.updated_at;
-      }
-      return { kind: "fallback", reason: "unauthorized" };
-    }
-    if (res.status === 403) {
-      console.error("[x-agent-mesh] X connection_status lookup answered HTTP 403");
-      return { kind: "fallback", reason: "forbidden" };
-    }
-    if (res.status === 429) {
-      console.error("[x-agent-mesh] X connection_status lookup answered HTTP 429");
-      const tNow = this.now();
-      const backoffMs = parseRetryAfterMs(res, tNow);
-      this.recordFollowsBackoff(self.id, tNow + backoffMs, tNow);
-      return { kind: "fallback", reason: "rate_limited" };
-    }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 401) {
+        console.error("[x-agent-mesh] X connection_status lookup answered HTTP 401");
+        // Clear revoked/expired token best-effort (guarded by updated_at) so we do not keep retrying it,
+        // and keep `self.updated_at` in sync so the fallback proposal does not trip stale_agent.
+        const cleared = await this.store
+          .updateAgent(self.x_user_id, { x_oauth_token_enc: null, x_oauth_scopes: null, x_oauth_expires_at: null }, self.updated_at)
+          .catch(() => null);
+        if (cleared) {
+          self.x_oauth_token_enc = null;
+          self.x_oauth_scopes = null;
+          self.x_oauth_expires_at = null;
+          self.updated_at = cleared.updated_at;
+        }
+        return { kind: "fallback", reason: "unauthorized" };
+      }
+      if (res.status === 403) {
+        console.error("[x-agent-mesh] X connection_status lookup answered HTTP 403");
+        return { kind: "fallback", reason: "forbidden" };
+      }
+      if (res.status === 429) {
+        console.error("[x-agent-mesh] X connection_status lookup answered HTTP 429");
+        const tNow = this.now();
+        const backoffMs = parseRetryAfterMs(res, tNow);
+        this.recordFollowsBackoff(self.id, tNow + backoffMs, tNow);
+        return { kind: "fallback", reason: "rate_limited" };
+      }
       console.error(`[x-agent-mesh] X connection_status lookup answered HTTP ${res.status}`);
       return { kind: "fallback", reason: "upstream_error" };
     }

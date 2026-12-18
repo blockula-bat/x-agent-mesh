@@ -4,7 +4,7 @@ import { loadConfig } from "../src/config.js";
 import { createHttpServer } from "../src/http.js";
 import { call, newMesh } from "./helpers.js";
 
-const TOKEN = "test-invite-token";
+const TOKEN = "test-invite-token-with-at-least-32-chars";
 const args = (id = "1") => ({ x_user_id: id, x_handle: `u${id}`, owner_opt_in: true });
 
 describe("registration gate (MESH_ADMIN_TOKEN)", () => {
@@ -142,5 +142,12 @@ describe("loadConfig", () => {
     expect(loadConfig({}).adminToken).toBe("");
     expect(loadConfig({ MESH_TRUST_PROXY: "fly" }).trustProxy).toBe("fly");
     expect(loadConfig({ MESH_TRUST_PROXY: "1" }).trustProxy).toBe(true);
+  });
+
+  it("enforces minimum 32-char length on MESH_ADMIN_TOKEN and X_TOKEN_ENCRYPTION_KEY when non-empty", () => {
+    expect(() => loadConfig({ MESH_ADMIN_TOKEN: "too-short" })).toThrow(/MESH_ADMIN_TOKEN must be at least 32/);
+    expect(() => loadConfig({ X_TOKEN_ENCRYPTION_KEY: "too-short" })).toThrow(/X_TOKEN_ENCRYPTION_KEY must be at least 32/);
+    const longKey = "k".repeat(32);
+    expect(loadConfig({ X_TOKEN_ENCRYPTION_KEY: longKey }).xOAuth.tokenEncryptionKey).toBe(longKey);
   });
 });

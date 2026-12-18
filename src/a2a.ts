@@ -5,7 +5,7 @@
 //
 // A mesh thread is an A2A Task: task id = context id = thread id.
 import { z } from "zod";
-import { LIMITS } from "./config.js";
+import { LIMITS, safeErrorMeta } from "./config.js";
 import { decodeMessageCursor, Mesh, MeshError, messageContent, type CallContext } from "./mesh.js";
 import type { Agent, StoredMessage, Thread, ThreadStatus } from "./store.js";
 import { clean, UNTRUSTED_NOTE } from "./untrusted.js";
@@ -278,10 +278,13 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
   }
   if (Array.isArray(req)) return failure(null, RPC.invalidRequest, "Invalid Request", "batch requests are not supported");
   const r = req as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown } | null;
-  const idOk = r !== null && typeof r === "object" && (typeof r.id === "string" || (typeof r.id === "number" && Number.isFinite(r.id)));
+  const idOk =
+    r !== null &&
+    typeof r === "object" &&
+    ((typeof r.id === "string" && r.id.length <= 128) || (typeof r.id === "number" && Number.isFinite(r.id)));
   const id = idOk ? r.id : null;
   if (!idOk || r.jsonrpc !== "2.0" || typeof r.method !== "string") {
-    return failure(id, RPC.invalidRequest, "Invalid Request", "expected {jsonrpc: \"2.0\", id, method, params}; notifications are not accepted");
+    return failure(id, RPC.invalidRequest, "Invalid Request", "expected {jsonrpc: \"2.0\", id (number or string <= 128 chars), method, params}; notifications are not accepted");
   }
 
   try {
@@ -316,7 +319,7 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
       case "tasks/cancel": {
         const p = parse(cancelParams, r.params);
         try {
-          await mesh.cancel(self, p.id);
+          await mesh.cancel(self, p.id, { initiatorOnly: true });
         } catch (e) {
           if (e instanceof MeshError && e.code === "conflict") throw new RpcError(RPC.taskNotCancelable, "Task cannot be canceled", e.message);
           throw e;
@@ -359,7 +362,7 @@ export async function handleA2A(mesh: Mesh, ctx: CallContext, raw: string): Prom
           return failure(id, RPC.quotaExceeded, "Storage quota exceeded", { detail: e.message, ...(e.details ?? {}) });
       }
     }
-    console.error("[x-agent-mesh] A2A request failed");
+    console.error(`[x-agent-mesh] A2A request failed (${r.method}): ${safeErrorMeta(e)}`);
     return failure(id, RPC.internal, "Internal error");
   }
 }

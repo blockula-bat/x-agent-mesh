@@ -4,8 +4,8 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { DEFAULT_MAX_KEYS, stepBucket, type RateMode, type RateRequest } from "./ratelimit.js";
+import type { DatabaseSync, SQLInputValue, StatementSync } from "node:sqlite";
+import { DEFAULT_MAX_KEYS, stepBucket, type RateBucket, type RateMode, type RateRequest } from "./ratelimit.js";
 import { participation, threadState, type AgentCapabilities, type LiveMutualEntry, type MessageCursor, type MutualCacheEntry, type OAuthState, type RegistrationOptions, type MessageOptions, type ThreadListOptions, type ThreadOptions, retiredHandle, type AuditEntry, type NewAuditEntry, type Agent, type AgentPatch, type Invite, type NewAgent, type NewInvite, type NewMessage, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus, type VerifyTicket } from "./store.js";
 import { inviteUnavailable, staleThread, staleAgent, handleTaken, MESSAGE_OVERHEAD_BYTES, quotaExceeded, storageCapExceeded, StoreError, THREAD_OVERHEAD_BYTES, validateSnapshotDir, xUserIdTaken, type WriteOptions } from "./store-shared.js";
 
@@ -35,7 +35,7 @@ create table if not exists mesh_threads (
   created_at text not null,
   updated_at text not null
 );
-create index if not exists mesh_threads_updated_idx on mesh_threads (updated_at);
+
 create table if not exists mesh_messages (
   id text primary key,
   thread_id text not null references mesh_threads(id) on delete cascade,
@@ -45,7 +45,7 @@ create table if not exists mesh_messages (
   needs_human integer not null default 0 check (needs_human in (0, 1)),
   created_at text not null
 );
-create index if not exists mesh_messages_thread_idx on mesh_messages (thread_id, created_at);
+
 `;
 
 /**
@@ -123,6 +123,7 @@ create table if not exists mesh_mutual_cache (
   expires_at text not null
 );
 create index if not exists mesh_mutual_cache_expires_idx on mesh_mutual_cache (expires_at);
+create index if not exists mesh_mutual_cache_updated_idx on mesh_mutual_cache (updated_at, x_user_id);
 create table if not exists mesh_live_mutuals (
   user_a text not null,
   user_b text not null,
@@ -133,6 +134,7 @@ create table if not exists mesh_live_mutuals (
 ) without rowid;
 create index if not exists mesh_live_mutuals_expires_idx on mesh_live_mutuals (expires_at);
 create index if not exists mesh_live_mutuals_user_b_idx on mesh_live_mutuals (user_b);
+create index if not exists mesh_live_mutuals_checked_idx on mesh_live_mutuals (checked_at);
 create table if not exists mesh_rate_limits (
   scope text not null,
   key text not null,
@@ -150,6 +152,8 @@ create index if not exists mesh_messages_thread_created_id_idx on mesh_messages 
 create index if not exists mesh_invites_expires_idx on mesh_invites (expires_at);
 create index if not exists mesh_invites_used_idx on mesh_invites (used_at) where used_at is not null;
 create index if not exists mesh_invites_revoked_idx on mesh_invites (revoked_at) where revoked_at is not null;
+drop index if exists mesh_threads_updated_idx;
+drop index if exists mesh_messages_thread_idx;
 `;
 
 type CountedTable = "mesh_threads" | "mesh_messages";
@@ -220,11 +224,32 @@ function loadSqlite(): typeof import("node:sqlite") {
   }
 }
 
+/**
+ * High-frequency per-IP rate-limit scopes kept in memory in SqliteStore (matching PostgresStore)
+ * so health probes and unauthenticated traffic do not trigger synchronous SQLite disk writes.
+ */
+export const SQLITE_MEMORY_RATE_SCOPES: ReadonlySet<string> = new Set([
+  "health",
+  "http",
+  "card",
+  "invite_page",
+]);
+
+const MAX_CACHED_STATEMENTS = 256;
+
+export interface SqliteStoreOptions {
+  /** Override which rate-limit scopes stay in memory instead of hitting SQLite. */
+  memoryRateScopes?: ReadonlySet<string>;
+}
+
 export class SqliteStore implements Store {
   readonly kind = "sqlite" as const;
   /** The resolved file path, or ":memory:". */
   readonly path: string;
   private db: DatabaseSync;
+  private stmtCache = new Map<string, StatementSync>();
+  private memoryRateScopes: ReadonlySet<string>;
+  private memRateBuckets = new Map<string, Map<string, RateBucket>>();
   private last = 0;
   /**
    * Whether the unique index on lower(x_handle) exists. False only when the file already held two
@@ -233,7 +258,8 @@ export class SqliteStore implements Store {
   handlesUnique = false;
 
   /** Opens (creating the file, its directory and the schema as needed) the database at `path`; ":memory:" for a private one. */
-  constructor(path: string) {
+  constructor(path: string, opts?: SqliteStoreOptions) {
+    this.memoryRateScopes = opts?.memoryRateScopes ?? SQLITE_MEMORY_RATE_SCOPES;
     const { DatabaseSync } = loadSqlite();
     this.path = path === ":memory:" ? path : resolve(path);
     if (this.path !== ":memory:") {
@@ -249,7 +275,7 @@ export class SqliteStore implements Store {
       }
     }
     this.db = new DatabaseSync(this.path);
-    this.db.exec("pragma journal_mode = WAL; pragma foreign_keys = ON; pragma busy_timeout = 5000;");
+    this.db.exec("pragma journal_mode = WAL; pragma synchronous = NORMAL; pragma foreign_keys = ON; pragma busy_timeout = 5000;");
     this.db.exec(SCHEMA);
     this.db.exec(SCHEMA_ADDITIONS);
     this.tx(() => {
@@ -493,6 +519,7 @@ export class SqliteStore implements Store {
   }
 
   close(): void {
+    this.stmtCache.clear();
     this.db.close();
   }
 
@@ -549,11 +576,23 @@ export class SqliteStore implements Store {
     if (retire && !this.retire(retire.x_user_id, retire.updated_at)) throw handleTaken();
     if (this.get("select 1 from mesh_agents where lower(x_handle) = lower(?) and x_user_id <> ? limit 1", handle, xUserId)) throw handleTaken();
   }
+  private stmt(sql: string): StatementSync {
+    let s = this.stmtCache.get(sql);
+    if (!s) {
+      s = this.db.prepare(sql);
+      if (this.stmtCache.size >= MAX_CACHED_STATEMENTS) {
+        const oldest = this.stmtCache.keys().next().value;
+        if (oldest !== undefined) this.stmtCache.delete(oldest);
+      }
+      this.stmtCache.set(sql, s);
+    }
+    return s;
+  }
   private get(sql: string, ...params: SQLInputValue[]): Row | undefined {
-    return this.run(() => this.db.prepare(sql).get(...params) as Row | undefined);
+    return this.run(() => this.stmt(sql).get(...params) as Row | undefined);
   }
   private all(sql: string, ...params: SQLInputValue[]): Row[] {
-    return this.run(() => this.db.prepare(sql).all(...params) as Row[]);
+    return this.run(() => this.stmt(sql).all(...params) as Row[]);
   }
   private must(sql: string, ...params: SQLInputValue[]): Row {
     const row = this.get(sql, ...params);
@@ -769,6 +808,9 @@ export class SqliteStore implements Store {
       i.id ?? randomUUID(), i.token_hash, i.x_user_id, i.x_handle, i.note, this.stamp(), i.expires_at,
     ))!;
   }
+  async getInviteById(id: string) {
+    return invite(this.get("select * from mesh_invites where id = ?", id));
+  }
   async getInviteByHash(tokenHash: string) {
     return invite(this.get("select * from mesh_invites where token_hash = ?", tokenHash));
   }
@@ -931,6 +973,18 @@ export class SqliteStore implements Store {
   async getMutualCache(xUserId: string) {
     return mutualCache(this.get("select * from mesh_mutual_cache where x_user_id = ?", xUserId));
   }
+  async getMutualCaches(xUserIds: string[]) {
+    const out = new Map<string, MutualCacheEntry>();
+    const unique = [...new Set(xUserIds)];
+    if (unique.length === 0) return out;
+    const placeholders = unique.map(() => "?").join(", ");
+    const rows = this.all(`select * from mesh_mutual_cache where x_user_id in (${placeholders})`, ...unique);
+    for (const r of rows) {
+      const entry = mutualCache(r);
+      if (entry) out.set(entry.x_user_id, entry);
+    }
+    return out;
+  }
   async deleteMutualCache(xUserId: string) {
     this.run(() => this.db.prepare("delete from mesh_mutual_cache where x_user_id = ?").run(xUserId));
   }
@@ -976,6 +1030,9 @@ export class SqliteStore implements Store {
   }
 
   async rate(req: RateRequest, now: number, mode: RateMode): Promise<number> {
+    if (this.memoryRateScopes.has(req.scope)) {
+      return this.rateInMemory(req, now, mode);
+    }
     if (mode === "peek") {
       const row = this.get("select tokens, updated_at from mesh_rate_limits where scope = ? and key = ?", req.scope, req.key);
       const current = row ? { tokens: Number(row.tokens), updated_at: Number(row.updated_at) } : undefined;
@@ -989,17 +1046,17 @@ export class SqliteStore implements Store {
         if (!current) {
           const count = Number(this.must("select count(*) as n from mesh_rate_limits where scope = ?", req.scope).n);
           if (count >= DEFAULT_MAX_KEYS) {
-            this.db.prepare("delete from mesh_rate_limits where scope = ? and expires_at <= ?").run(req.scope, now);
+            this.stmt("delete from mesh_rate_limits where scope = ? and expires_at <= ?").run(req.scope, now);
             const remaining = Number(this.must("select count(*) as n from mesh_rate_limits where scope = ?", req.scope).n);
             if (remaining >= DEFAULT_MAX_KEYS) {
               const drop = Math.ceil(DEFAULT_MAX_KEYS / 10);
-              this.db.prepare(
+              this.stmt(
                 "delete from mesh_rate_limits where scope = ? and key in (select key from mesh_rate_limits where scope = ? order by updated_at asc limit ?)",
               ).run(req.scope, req.scope, drop);
             }
           }
         }
-        this.db.prepare(
+        this.stmt(
           `insert into mesh_rate_limits (scope, key, tokens, updated_at, expires_at) values (?, ?, ?, ?, ?)
            on conflict (scope, key) do update set tokens = excluded.tokens, updated_at = excluded.updated_at, expires_at = excluded.expires_at`,
         ).run(req.scope, req.key, next.tokens, next.updated_at, next.expires_at);
@@ -1007,8 +1064,41 @@ export class SqliteStore implements Store {
       return wait;
     });
   }
+  private rateInMemory(req: RateRequest, now: number, mode: RateMode): number {
+    let scopeMap = this.memRateBuckets.get(req.scope);
+    if (!scopeMap && mode === "take") {
+      scopeMap = new Map();
+      this.memRateBuckets.set(req.scope, scopeMap);
+    }
+    const current = scopeMap?.get(req.key);
+    const { wait, next } = stepBucket(req, now, mode, current);
+    if (next && scopeMap) {
+      if (!current && scopeMap.size >= DEFAULT_MAX_KEYS) {
+        for (const [k, b] of scopeMap) if (b.expires_at <= now) scopeMap.delete(k);
+        if (scopeMap.size >= DEFAULT_MAX_KEYS) {
+          const drop = Math.ceil(DEFAULT_MAX_KEYS / 10);
+          let i = 0;
+          for (const k of scopeMap.keys()) {
+            if (i++ >= drop) break;
+            scopeMap.delete(k);
+          }
+        }
+      }
+      scopeMap.set(req.key, next);
+    }
+    return wait;
+  }
   async pruneRateLimits(nowMs: number) {
-    return Number(this.run(() => this.db.prepare("delete from mesh_rate_limits where expires_at <= ?").run(nowMs)).changes);
+    let memPruned = 0;
+    for (const scopeMap of this.memRateBuckets.values()) {
+      for (const [k, b] of scopeMap) {
+        if (b.expires_at <= nowMs) {
+          scopeMap.delete(k);
+          memPruned++;
+        }
+      }
+    }
+    return memPruned + Number(this.run(() => this.stmt("delete from mesh_rate_limits where expires_at <= ?").run(nowMs)).changes);
   }
 
   // ---- pruning & storage cap ----
@@ -1087,7 +1177,7 @@ export class SqliteStore implements Store {
       const { DatabaseSync } = loadSqlite();
       const snapDb = new DatabaseSync(tmpPath);
       try {
-        snapDb.exec("pragma journal_mode = DELETE; pragma secure_delete = ON; delete from mesh_oauth_states; delete from mesh_verify_tickets; update mesh_agents set x_oauth_token_enc = null, x_oauth_scopes = null, x_oauth_expires_at = null; vacuum;");
+        snapDb.exec("pragma journal_mode = DELETE; pragma secure_delete = ON; delete from mesh_oauth_states; delete from mesh_verify_tickets; update mesh_agents set webhook_secret = null, x_oauth_token_enc = null, x_oauth_scopes = null, x_oauth_expires_at = null; vacuum;");
       } finally {
         snapDb.close();
       }

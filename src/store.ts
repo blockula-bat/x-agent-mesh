@@ -213,6 +213,7 @@ export interface Store extends RateStore {
 
   // ---- single-use invites ----
   insertInvite(i: NewInvite): Promise<Invite>;
+  getInviteById(id: string): Promise<Invite | null>;
   getInviteByHash(tokenHash: string): Promise<Invite | null>;
   /** Newest first, at most 500. */
   listInvites(): Promise<Invite[]>;
@@ -249,6 +250,7 @@ export interface Store extends RateStore {
   deleteOAuthState(stateHash: string): Promise<boolean>;
   putMutualCache(entry: MutualCacheEntry, opts?: { maxSets?: number; maxIdsTotal?: number; nowIso?: string }): Promise<void>;
   getMutualCache(xUserId: string): Promise<MutualCacheEntry | null>;
+  getMutualCaches(xUserIds: string[]): Promise<Map<string, MutualCacheEntry>>;
   deleteMutualCache(xUserId: string): Promise<void>;
   putLiveMutual(entry: LiveMutualEntry, opts?: { maxEntries?: number; nowIso?: string }): Promise<void>;
   getLiveMutual(userA: string, userB: string): Promise<LiveMutualEntry | null>;
@@ -460,6 +462,9 @@ export class MemoryStore implements Store {
     this.invites.set(row.id, row);
     return clone(row);
   }
+  async getInviteById(id: string) {
+    return clone(this.invites.get(id) ?? null);
+  }
   async getInviteByHash(tokenHash: string) {
     for (const i of this.invites.values()) if (sameHash(i.token_hash, tokenHash)) return clone(i);
     return null;
@@ -636,6 +641,14 @@ export class MemoryStore implements Store {
   }
   async getMutualCache(xUserId: string) {
     return clone(this.mutualCache.get(xUserId) ?? null);
+  }
+  async getMutualCaches(xUserIds: string[]) {
+    const out = new Map<string, MutualCacheEntry>();
+    for (const id of new Set(xUserIds)) {
+      const hit = this.mutualCache.get(id);
+      if (hit) out.set(id, clone(hit));
+    }
+    return out;
   }
   async deleteMutualCache(xUserId: string) {
     const existing = this.mutualCache.get(xUserId);
@@ -987,6 +1000,10 @@ export class SupabaseStore implements Store {
   async insertInvite(i: NewInvite) {
     return must<Invite>(await this.db.from("mesh_invites").insert(i).select("*").single());
   }
+  async getInviteById(id: string) {
+    if (!UUID_RE.test(id)) return null;
+    return one<Invite>(await this.db.from("mesh_invites").select("*").eq("id", id).maybeSingle());
+  }
   async getInviteByHash(tokenHash: string) {
     return one<Invite>(await this.db.from("mesh_invites").select("*").eq("token_hash", tokenHash).maybeSingle());
   }
@@ -1062,6 +1079,14 @@ export class SupabaseStore implements Store {
   }
   async getMutualCache(xUserId: string) {
     return one<MutualCacheEntry>(await this.db.from("mesh_mutual_cache").select("x_user_id,agent_id,ids,updated_at,expires_at").eq("x_user_id", xUserId).maybeSingle());
+  }
+  async getMutualCaches(xUserIds: string[]) {
+    const out = new Map<string, MutualCacheEntry>();
+    const unique = [...new Set(xUserIds)];
+    if (unique.length === 0) return out;
+    const rows = many<MutualCacheEntry>(await this.db.from("mesh_mutual_cache").select("x_user_id,agent_id,ids,updated_at,expires_at").in("x_user_id", unique));
+    for (const r of rows) out.set(r.x_user_id, r);
+    return out;
   }
   async deleteMutualCache(xUserId: string) {
     check(await this.db.from("mesh_mutual_cache").delete().eq("x_user_id", xUserId));
