@@ -85,8 +85,12 @@ export const storageCapExceeded = (usedBytes: number, neededBytes: number, limit
 export const THREAD_OVERHEAD_BYTES = 256;
 export const MESSAGE_OVERHEAD_BYTES = 128;
 
-export const threadBytes = (t: { goal: string; participants: string[] }): number =>
-  Buffer.byteLength(t.goal) + Buffer.byteLength(JSON.stringify(t.participants)) + THREAD_OVERHEAD_BYTES;
+export const threadBytes = (t: { goal: string; participants: string[]; scope?: unknown; handoff?: unknown }): number =>
+  Buffer.byteLength(t.goal) +
+  Buffer.byteLength(JSON.stringify(t.participants)) +
+  (t.scope == null ? 0 : Buffer.byteLength(JSON.stringify(t.scope))) +
+  (t.handoff == null ? 0 : Buffer.byteLength(JSON.stringify(t.handoff))) +
+  THREAD_OVERHEAD_BYTES;
 
 export const messageBytes = (message: Record<string, unknown>): number => Buffer.byteLength(JSON.stringify(message)) + MESSAGE_OVERHEAD_BYTES;
 

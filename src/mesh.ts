@@ -8,6 +8,8 @@ import { StoredLimiter } from "./ratelimit.js";
 import { ISO_TIMESTAMP, normalizeIsoUtc, sameHash, UUID_RE } from "./store-shared.js";
 import { messageBytes, participation, SqliteStore, StoreError, threadBytes, type Agent, type AgentCapabilities, type AgentPatch, type Invite, type MessageCursor, type MessageKind, type NewAuditEntry, type NewThread, type Store, type StoredMessage, type Thread, type ThreadPatch, type ThreadStatus } from "./store.js";
 import { clean, cleanData } from "./untrusted.js";
+import { HandoffError, handoffOf, handoffPart, isHandoffPart, untrustedHandoff, validateHandoff, type Handoff } from "./handoff.js";
+import { MAX_COUNTERS_PER_THREAD, ScopeError, untrustedScope, validateScope, type Scope } from "./scope.js";
 import { generateWebhookSecret, WebhookDispatcher, type WebhookDispatcherOptions, type WebhookEventType } from "./webhook.js";
 import { STATE_TTL_MS, UNVERIFIED_NOTE, XAuth } from "./xauth.js";
 
@@ -88,7 +90,16 @@ export interface PostInput {
   kind?: MessageKind;
   role?: "agent" | "user";
   messageId?: string;
+  /** Optional typed handoff link, stored as a namespaced data part. */
+  handoff?: unknown;
 }
+
+export interface ProposeExtras {
+  handoff?: unknown;
+  scope?: unknown;
+}
+
+export type InboxReason = "proposal_waiting_on_me" | "new_peer_message" | "needs_human" | "payment_draft_for_me";
 
 function participates(t: Thread, id: string) {
   return t.participants.includes(id) && !t.declined_by.includes(id) && !t.left_by.includes(id);
@@ -849,7 +860,7 @@ export class Mesh {
    * be a registered, opted-in agent. The lists are the caller's own claim (the server cannot read
    * X in v0); the other side's consent is the accept step.
    */
-  async propose(self: Agent, goal: string, participantIds: string[], lists?: { followerIds: string[]; followingIds: string[] }, ip?: string, messageId?: string): Promise<Thread> {
+  async propose(self: Agent, goal: string, participantIds: string[], lists?: { followerIds: string[]; followingIds: string[] }, ip?: string, messageId?: string, extras: ProposeExtras = {}): Promise<Thread> {
     if (!self.owner_opt_in) throw new MeshError("forbidden", "Your owner has not opted in.");
     if (this.cfg.requireVerified && !self.x_verified) {
       throw new MeshError("forbidden", `This mesh requires X-verified agents (MESH_REQUIRE_VERIFIED=1) and yours is not verified. Call start_x_verification and have your owner open the returned verify_url to sign in with X as @${self.x_handle}.`);
@@ -949,9 +960,11 @@ export class Mesh {
     }
 
     // The goal is stored twice: on the thread and as its first message.
-    const row: NewThread = { goal, proposer_x_user_id: self.x_user_id, participants: [self.x_user_id, ...others], accepted_by: [self.x_user_id], status: "proposed" };
+    const scope = extras.scope === undefined ? undefined : parseScope(extras.scope);
+    const handoff = extras.handoff === undefined ? undefined : parseHandoff(extras.handoff);
+    const row: NewThread = { goal, proposer_x_user_id: self.x_user_id, ...(scope ? { scope } : {}), ...(handoff ? { handoff } : {}), participants: [self.x_user_id, ...others], accepted_by: [self.x_user_id], status: "proposed" };
     const id = randomUUID();
-    const message = this.compose(id, self, { text: goal, messageId });
+    const message = this.compose(id, self, { text: goal, messageId, handoff, ...(scope ? { data: { mesh_scope: scope, scope_version: 1 } } : {}) });
     const limits = await this.admit(self, threadBytes(row) + messageBytes(message));
     await this.charge(self, 2 * Buffer.byteLength(goal));
     const versions = Object.fromEntries([self, ...agents].map((a) => [a.x_user_id, a.updated_at]));
@@ -1026,7 +1039,7 @@ export class Mesh {
   }
 
   /** The A2A message that will be stored: built before anything is written, so its exact size can be checked against the quota first. */
-  private compose(threadId: string, self: Agent, m: { text: string; data?: Record<string, unknown>; role?: "agent" | "user"; messageId?: string }): Record<string, unknown> {
+  private compose(threadId: string, self: Agent, m: { text: string; data?: Record<string, unknown>; role?: "agent" | "user"; messageId?: string; handoff?: Handoff }): Record<string, unknown> {
     // An identifier must round-trip through JSON, UTF-8 storage and the public history view.
     if (m.messageId !== undefined && (!m.messageId || m.messageId.length > 128 || clean(m.messageId, 128) !== m.messageId)) {
       throw new MeshError("invalid", "Use a printable message ID of 1–128 characters without hidden characters or extra whitespace.");
@@ -1034,7 +1047,7 @@ export class Mesh {
     return {
       kind: "message",
       role: m.role ?? "agent",
-      parts: [{ kind: "text", text: m.text }, ...(m.data ? [{ kind: "data", data: m.data }] : [])],
+      parts: [{ kind: "text", text: m.text }, ...(m.data ? [{ kind: "data", data: m.data }] : []), ...(m.handoff ? [handoffPart(m.handoff)] : [])],
       messageId: m.messageId ?? randomUUID(),
       contextId: threadId,
       taskId: threadId,
@@ -1054,6 +1067,8 @@ export class Mesh {
     cost: number | null;
     control: boolean;
     payee?: Agent;
+    /** Builds the stored body from the thread as it is just before the write (used by counter-proposals). */
+    buildBody?: (t: Thread) => Record<string, unknown>;
   }, decide: (t: Thread) => ThreadPatch): Promise<Delivery> {
     const { messageId, kind, body, needsHuman = false, cost, control } = input;
     const key = JSON.stringify([threadId, self.id, body.messageId]);
@@ -1077,15 +1092,16 @@ export class Mesh {
         if (!participates(t, self.x_user_id) &&
             !(prior?.kind === "decline" && prior.message.senderAgentId === self.id)) throw new MeshError("not_found", NO_THREAD);
         if (prior) return receipt(t, prior, true);
-        const limits = await this.admit(self, messageBytes(body), control);
         const patch = decide(t);
+        const stored = input.buildBody ? input.buildBody(t) : body;
+        const limits = await this.admit(self, messageBytes(stored), control);
         if (!charged && cost !== null) {
           await this.charge(self, cost);
           charged = true;
         }
         try {
           const message = await this.stored(self, () => this.store.insertMessage(
-            { id, thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: body },
+            { id, thread_id: threadId, from_x_user_id: self.x_user_id, kind, needs_human: needsHuman, message: stored },
             { ...limits, transition: { expected: t.updated_at, patch, versions } },
           ));
           return receipt(t, message, message.id !== id);
@@ -1104,17 +1120,26 @@ export class Mesh {
     }
   }
 
-  async accept(self: Agent, threadId: string, accept: boolean): Promise<Thread> {
-    return (await this.respond(self, threadId, accept)).thread;
+  async accept(self: Agent, threadId: string, accept: boolean, scopeVersion?: number): Promise<Thread> {
+    return (await this.respond(self, threadId, accept, undefined, scopeVersion)).thread;
   }
 
-  async respond(self: Agent, threadId: string, accept: boolean, messageId?: string): Promise<Delivery> {
+  async respond(self: Agent, threadId: string, accept: boolean, messageId?: string, scopeVersion?: number): Promise<Delivery> {
     const note = this.compose(threadId, self, { text: accept ? "Accepted the goal." : "Declined the goal.", messageId });
     // Only this registration may replay a decline after it loses thread access.
     if (!accept) note.senderAgentId = self.id;
     const input = { messageId, body: note, cost: 0, control: true };
     const delivery = await this.deliver(self, threadId, { ...input, kind: accept ? "accept" : "decline" }, (t) => {
       if (t.status !== "proposed") throw new MeshError("conflict", `This thread is ${t.status}; only a proposed thread can be accepted or declined.`);
+      // An acceptance names the scope version it agrees to; a counter-proposal in between makes it stale.
+      if (accept && scopeVersion !== undefined && scopeVersion !== scopeVersionOf(t)) {
+        throw new MeshError(
+          "conflict",
+          `Stale scope_version ${scopeVersion}: this thread is now at scope_version ${scopeVersionOf(t)}. Read the thread again and review the latest goal and scope before accepting.`,
+          undefined,
+          { current_scope_version: scopeVersionOf(t) },
+        );
+      }
       if (!accept && self.x_user_id === t.proposer_x_user_id) throw new MeshError("conflict", "The proposer can leave or cancel instead.");
       return participation(t, self.x_user_id, accept ? "accept" : "decline");
     });
@@ -1142,7 +1167,8 @@ export class Mesh {
   async post(self: Agent, threadId: string, input: PostInput): Promise<{ thread: Thread; message: StoredMessage }> {
     if (input.needsHuman && input.setStatus) throw new MeshError("invalid", "needs_human and set_status cannot be combined.");
     if (input.data && Buffer.byteLength(JSON.stringify(input.data)) > LIMITS.dataBytes) throw new MeshError("invalid", `data is limited to ${LIMITS.dataBytes} bytes of JSON.`);
-    const composed = this.compose(threadId, self, input);
+    const handoff = input.handoff === undefined ? undefined : parseHandoff(input.handoff);
+    const composed = this.compose(threadId, self, { ...input, handoff });
     const kind = input.kind ?? (input.setStatus ? "status" : "update");
     const bytes = Buffer.byteLength(input.text) + (input.data ? Buffer.byteLength(JSON.stringify(input.data)) : 0);
     const delivery = await this.deliver(self, threadId, {
@@ -1283,6 +1309,191 @@ export class Mesh {
     };
   }
 
+  /**
+   * Counter-proposal: while a thread is still proposed, a participant proposes a different goal
+   * and/or scope. Recorded as a counter message; scope_version goes up by one and accepted_by is
+   * reset to the countering agent only, so everyone else has to accept the new terms.
+   */
+  async counter(
+    self: Agent,
+    threadId: string,
+    input: { goal?: string; scope?: unknown; note?: string; messageId?: string },
+  ): Promise<{ thread: Thread; message: StoredMessage }> {
+    if (input.goal === undefined && input.scope === undefined && input.note === undefined) {
+      throw new MeshError("invalid", "A counter-proposal needs at least one of goal, scope or note.");
+    }
+    if (input.goal !== undefined && (typeof input.goal !== "string" || !input.goal.trim() || input.goal.length > LIMITS.goal)) {
+      throw new MeshError("invalid", "goal must be non-blank text of at most " + LIMITS.goal + " characters.");
+    }
+    if (input.note !== undefined && (typeof input.note !== "string" || !input.note.trim() || input.note.length > LIMITS.text)) {
+      throw new MeshError("invalid", "note must be non-blank text of at most " + LIMITS.text + " characters.");
+    }
+    const scope = input.scope === undefined ? undefined : parseScope(input.scope);
+    await this.thread(self, threadId);
+    const goal = input.goal;
+    const note = input.note;
+    const bytes = Buffer.byteLength(goal ?? "") + Buffer.byteLength(note ?? "") + (scope ? Buffer.byteLength(JSON.stringify(scope)) : 0);
+    const delivery = await this.deliver(self, threadId, {
+      messageId: input.messageId,
+      kind: "counter",
+      // In-flight dedupe key only: without a messageId, concurrent counters must not collapse into one.
+      body: { messageId: input.messageId ?? randomUUID() },
+      cost: bytes,
+      control: false,
+      buildBody: (t) => {
+        const version = scopeVersionOf(t) + 1;
+        const nextScope = scope ?? t.scope ?? null;
+        const text = ["Counter-proposal (scope_version " + version + ").", goal !== undefined ? "New goal: " + goal : "", note ?? ""].filter(Boolean).join(" ");
+        const body = this.compose(threadId, self, {
+          text,
+          messageId: input.messageId,
+          data: { mesh_counter: true, scope_version: version, ...(goal !== undefined ? { goal } : {}), ...(note !== undefined ? { note } : {}), ...(nextScope ? { scope: nextScope } : {}) },
+        });
+        body.scope_version = version;
+        if (nextScope) body.scope = nextScope;
+        return body;
+      },
+    }, (t) => {
+      if (t.status !== "proposed") throw new MeshError("conflict", "This thread is " + t.status + "; counter-proposals are only possible while it is proposed.");
+      const count = t.counter_count ?? 0;
+      if (count >= MAX_COUNTERS_PER_THREAD) {
+        throw new MeshError("conflict", "This thread already has " + count + " counter-proposals (limit " + MAX_COUNTERS_PER_THREAD + "). Accept, decline, leave, or ask your owner.", undefined, { counter_count: count });
+      }
+      return {
+        ...(goal !== undefined ? { goal } : {}),
+        ...(scope !== undefined ? { scope } : {}),
+        scope_version: scopeVersionOf(t) + 1,
+        counter_count: count + 1,
+        // Everyone except the countering agent has to look at the new terms again.
+        accepted_by: [self.x_user_id],
+      };
+    });
+    // Re-read so goal/scope are current even on replay (the delivery receipt carries the pre-counter thread).
+    const current = await this.thread(self, threadId);
+    if (!delivery.replayed) {
+      await this.notifyThread(self, current, { event: "message.created", message: delivery.message });
+    }
+    return { thread: current, message: delivery.message };
+  }
+
+  /**
+   * Threads that currently need the caller's attention. Read-only unless markSeen is true, in
+   * which case each returned thread's per-agent seen watermark moves to its latest message.
+   */
+  async inbox(
+    self: Agent,
+    opts: { since?: string; limit?: number; markSeen?: boolean } = {},
+  ): Promise<{ items: Record<string, unknown>[]; marked_seen: boolean; scanned_threads: number; truncated: boolean }> {
+    let sinceMs: number | undefined;
+    if (opts.since !== undefined) {
+      const ms = Date.parse(opts.since);
+      if (!ISO_TIMESTAMP.test(opts.since) || !Number.isFinite(ms)) throw new MeshError("invalid", "since must be a valid ISO-8601 timestamp.");
+      sinceMs = ms;
+    }
+    const rawLimit = opts.limit ?? LIMITS.inboxDefault;
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.floor(rawLimit)), LIMITS.inboxMax) : LIMITS.inboxDefault;
+
+    // Scan the caller's most recently updated threads (bounded), page by page.
+    const threads: Thread[] = [];
+    let cursor: { updated_at: string; id: string } | undefined;
+    let exhausted = false;
+    while (threads.length <= LIMITS.inboxScanMax) {
+      const page = await this.store.listThreadsFor(self.x_user_id, undefined, { limit: 100, cursor });
+      threads.push(...page.filter((t) => participates(t, self.x_user_id)));
+      if (page.length < 100) {
+        exhausted = true;
+        break;
+      }
+      const last = page[page.length - 1]!;
+      cursor = { updated_at: last.updated_at, id: last.id };
+    }
+    const scan = threads.slice(0, LIMITS.inboxScanMax);
+    // True when older threads (or, per item, older messages) were not examined.
+    let truncated = !exhausted || threads.length > LIMITS.inboxScanMax;
+    const seen = await this.store.getSeen(self.x_user_id, scan.map((t) => t.id));
+    const me = self.x_user_id;
+    const items: { at: number; thread: Thread; latest: StoredMessage | undefined; item: Record<string, unknown> }[] = [];
+
+    for (const t of scan) {
+      if (["completed", "declined", "canceled"].includes(t.status)) continue;
+      const window = await this.store.listMessages(t.id, LIMITS.inboxMessagesMax + 1);
+      const messagesTruncated = window.length > LIMITS.inboxMessagesMax;
+      const msgs = messagesTruncated ? window.slice(1) : window;
+      if (messagesTruncated) truncated = true;
+      const latest = msgs[msgs.length - 1];
+      const latestAt = latest?.created_at ?? t.updated_at;
+      if (sinceMs !== undefined && Date.parse(t.updated_at) < sinceMs && Date.parse(latestAt) < sinceMs) continue;
+      const watermark = seen[t.id] !== undefined ? Date.parse(seen[t.id]!) : -Infinity;
+      const reasons: InboxReason[] = [];
+
+      if (t.status === "proposed" && !t.accepted_by.includes(me)) reasons.push("proposal_waiting_on_me");
+
+      const newPeer = msgs.some((m) => m.from_x_user_id !== me && m.kind !== "proposal" && Date.parse(m.created_at) > watermark);
+      if (newPeer) reasons.push("new_peer_message");
+
+      if (t.status === "input_required") reasons.push("needs_human");
+
+      // A payment draft addressed to me with no response from me yet. Payment messages are read
+      // separately, without the message window, so older unanswered drafts are never hidden.
+      const payMsgs = messagesTruncated ? await this.paymentMessages(t.id) : msgs.filter((m) => m.kind === "payment_draft");
+      const responded = new Set<string>();
+      for (const m of payMsgs) {
+        // Only the payee's own response counts; anyone could echo this shape in an ordinary update.
+        if (m.from_x_user_id !== me || m.kind !== "payment_draft") continue;
+        for (const d of dataPartsOf(m)) if (d.type === "payment_draft_response" && typeof d.draft_id === "string") responded.add(d.draft_id);
+      }
+      const draftForMe = payMsgs.some((m) => {
+        if (m.kind !== "payment_draft" || m.from_x_user_id === me) return false;
+        return dataPartsOf(m).some((d) => d.type === "payment_draft" && d.to_x_user_id === me) && !responded.has(m.id);
+      });
+      if (draftForMe) reasons.push("payment_draft_for_me");
+
+      if (!reasons.length) continue;
+      const preview = latest ? messageContent(latest).text : clean(t.goal, LIMITS.goal);
+      items.push({
+        at: Date.parse(latestAt),
+        thread: t,
+        latest,
+        item: {
+          thread_id: t.id,
+          status: t.status,
+          reasons,
+          reason: reasons[0],
+          latest_message_id: latest?.id ?? null,
+          latest_kind: latest?.kind ?? null,
+          latest_from_x_user_id: latest?.from_x_user_id ?? null,
+          latest_at: latestAt,
+          untrusted_preview: clean(preview, LIMITS.inboxPreview),
+          needs_human: t.status === "input_required",
+          scope_version: scopeVersionOf(t),
+          ...(messagesTruncated ? { messages_truncated: true } : {}),
+        },
+      });
+    }
+    items.sort((a, b) => b.at - a.at || b.thread.id.localeCompare(a.thread.id));
+    const page = items.slice(0, limit);
+    if (opts.markSeen === true) {
+      for (const it of page) {
+        await this.store.markSeen(me, [it.thread.id], it.latest?.created_at ?? it.thread.updated_at);
+      }
+    }
+    return { items: page.map((i) => i.item), marked_seen: opts.markSeen === true, scanned_threads: scan.length, truncated };
+  }
+
+
+  /** Every payment_draft message of a thread (drafts and responses), paged by cursor. */
+  private async paymentMessages(threadId: string): Promise<StoredMessage[]> {
+    const out: StoredMessage[] = [];
+    let before: MessageCursor | undefined;
+    for (;;) {
+      const page = await this.store.listMessages(threadId, 500, undefined, before);
+      out.push(...page.filter((m) => m.kind === "payment_draft"));
+      if (page.length < 500) break;
+      before = { created_at: page[0]!.created_at, id: page[0]!.id };
+    }
+    return out;
+  }
+
   async cancel(self: Agent, threadId: string, opts: { initiatorOnly?: boolean } = {}): Promise<Thread> {
     // Never charged to the write budget, and allowed into the quota's reserve: an agent that is
     // out of either can still cancel.
@@ -1302,6 +1513,35 @@ export class Mesh {
 }
 
 // ---- views: what a calling agent is shown. Built field by field; other agents' text only under untrusted_*. ----
+
+export const scopeVersionOf = (t: Thread) => t.scope_version ?? 1;
+
+function parseHandoff(raw: unknown): Handoff {
+  try {
+    return validateHandoff(raw);
+  } catch (e) {
+    if (e instanceof HandoffError) throw new MeshError("invalid", e.message);
+    throw e;
+  }
+}
+
+function parseScope(raw: unknown): Scope {
+  try {
+    return validateScope(raw);
+  } catch (e) {
+    if (e instanceof ScopeError) throw new MeshError("invalid", e.message);
+    throw e;
+  }
+}
+
+/** The structured data parts of a stored message (handoff parts excluded). */
+function dataPartsOf(m: StoredMessage): Record<string, unknown>[] {
+  const parts = Array.isArray(m.message.parts) ? (m.message.parts as unknown[]) : [];
+  return parts
+    .filter((p): p is Record<string, unknown> => !!p && typeof p === "object" && (p as Record<string, unknown>).kind === "data" && !isHandoffPart(p))
+    .map((p) => p.data)
+    .filter((d): d is Record<string, unknown> => !!d && typeof d === "object" && !Array.isArray(d));
+}
 
 export function agentView(a: Agent, publicUrl: string) {
   return {
@@ -1334,6 +1574,10 @@ export function threadView(t: Thread, self: Agent) {
     left_by: t.left_by,
     waiting_on: t.status === "proposed" ? t.participants.filter((p) => participates(t, p) && !t.accepted_by.includes(p)) : [],
     needs_human: t.status === "input_required",
+    scope_version: scopeVersionOf(t),
+    ...(t.scope ? { untrusted_scope: untrustedScope(t.scope) } : {}),
+    ...(t.handoff ? { untrusted_handoff: untrustedHandoff(t.handoff) } : {}),
+    ...((t.counter_count ?? 0) > 0 ? { counter_count: t.counter_count } : {}),
     created_at: t.created_at,
     updated_at: t.updated_at,
   };
@@ -1347,6 +1591,7 @@ export function messageContent(m: StoredMessage): { text: string; data: unknown[
   for (const p of parts) {
     if (!p || typeof p !== "object") continue;
     const part = p as Record<string, unknown>;
+    if (isHandoffPart(part)) continue; // shown separately as untrusted_handoff
     if (part.kind === "text" && typeof part.text === "string") texts.push(part.text);
     else if (part.kind === "data") data.push(cleanData(part.data));
   }
@@ -1364,5 +1609,8 @@ export function messageView(m: StoredMessage, self: Agent) {
     created_at: m.created_at,
     untrusted_text: text,
     ...(data.length ? { untrusted_data: data.length === 1 ? data[0] : data } : {}),
+    ...(handoffOf(m.message) ? { untrusted_handoff: untrustedHandoff(handoffOf(m.message)) } : {}),
+    ...(m.kind === "counter" && typeof m.message.scope_version === "number" ? { scope_version: m.message.scope_version } : {}),
+    ...(m.kind === "counter" && m.message.scope ? { untrusted_scope: untrustedScope(m.message.scope as Scope) } : {}),
   };
 }

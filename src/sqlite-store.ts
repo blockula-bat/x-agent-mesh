@@ -40,7 +40,7 @@ create table if not exists mesh_messages (
   id text primary key,
   thread_id text not null references mesh_threads(id) on delete cascade,
   from_x_user_id text not null,
-  kind text not null default 'update' check (kind in ('proposal','accept','decline','update','escalation','payment_draft','status')),
+  kind text not null default 'update' check (kind in ('proposal','accept','decline','update','escalation','payment_draft','status','counter')),
   message text not null check (json_valid(message)),
   needs_human integer not null default 0 check (needs_human in (0, 1)),
   created_at text not null
@@ -145,6 +145,12 @@ create table if not exists mesh_rate_limits (
 ) without rowid;
 create index if not exists mesh_rate_limits_expires_idx on mesh_rate_limits (expires_at);
 create index if not exists mesh_rate_limits_scope_expires_idx on mesh_rate_limits (scope, expires_at);
+create table if not exists mesh_thread_seen (
+  x_user_id text not null,
+  thread_id text not null references mesh_threads(id) on delete cascade,
+  seen_at text not null,
+  primary key (x_user_id, thread_id)
+) without rowid;
 create index if not exists mesh_rate_limits_scope_updated_idx on mesh_rate_limits (scope, updated_at);
 create index if not exists mesh_threads_updated_id_idx on mesh_threads (updated_at desc, id desc);
 create index if not exists mesh_threads_status_updated_idx on mesh_threads (status, updated_at);
@@ -171,7 +177,7 @@ export interface UsageSummary {
 }
 
 /** The size of a row as store-shared.ts defines it (threadBytes / messageBytes), computed by SQLite from what it stored. */
-const THREAD_BYTES_SQL = `(octet_length(goal) + octet_length(participants) + ${THREAD_OVERHEAD_BYTES})`;
+const THREAD_BYTES_SQL = `(octet_length(goal) + octet_length(participants) + coalesce(octet_length(scope), 0) + coalesce(octet_length(handoff), 0) + ${THREAD_OVERHEAD_BYTES})`;
 const MESSAGE_BYTES_SQL = `(octet_length(message) + ${MESSAGE_OVERHEAD_BYTES})`;
 
 /** One agent per handle, whatever its case. Created at start-up only when the existing rows allow it. */
@@ -294,8 +300,14 @@ export class SqliteStore implements Store {
       for (const name of ["declined_by", "left_by"]) {
         if (!columns.includes(name)) this.db.exec(`alter table mesh_threads add column ${name} text not null default '[]' check (json_valid(${name}))`);
       }
+      // Structured scope, counter-proposals and the proposal's handoff link (additive).
+      if (!columns.includes("scope")) this.db.exec("alter table mesh_threads add column scope text check (scope is null or json_valid(scope))");
+      if (!columns.includes("scope_version")) this.db.exec("alter table mesh_threads add column scope_version integer not null default 1");
+      if (!columns.includes("counter_count")) this.db.exec("alter table mesh_threads add column counter_count integer not null default 0");
+      if (!columns.includes("handoff")) this.db.exec("alter table mesh_threads add column handoff text check (handoff is null or json_valid(handoff))");
     });
     this.ensureMessageIndex();
+    this.ensureCounterKind();
     this.ensureHandleIndex();
     this.backfillParticipants();
     const columnAdded = this.ensureUsageColumn();
@@ -320,6 +332,45 @@ export class SqliteStore implements Store {
       this.db.exec(`create unique index if not exists mesh_messages_id_uniq
         on mesh_messages(thread_id, from_x_user_id, json_extract(message, '$.messageId')) where legacy_duplicate = 0`);
     });
+  }
+
+  /**
+   * A database made before counter-proposals has a CHECK on mesh_messages.kind without 'counter'.
+   * SQLite cannot alter a CHECK, so the table is rebuilt once, copying every row with its rowid
+   * (the stored_bytes marks in mesh_meta are rowids), then its indexes are recreated.
+   */
+  private ensureCounterKind() {
+    const sql = String(this.get("select sql from sqlite_master where type = 'table' and name = 'mesh_messages'")?.sql ?? "");
+    if (sql.includes("'counter'")) return;
+    const cols = this.all("pragma table_info(mesh_messages)").map((r) => String(r.name));
+    const has = (c: string) => cols.includes(c);
+    this.db.exec("pragma foreign_keys = OFF");
+    try {
+      this.tx(() => {
+        this.db.exec(`create table mesh_messages_new (
+          id text primary key,
+          thread_id text not null references mesh_threads(id) on delete cascade,
+          from_x_user_id text not null,
+          kind text not null default 'update' check (kind in ('proposal','accept','decline','update','escalation','payment_draft','status','counter')),
+          message text not null check (json_valid(message)),
+          needs_human integer not null default 0 check (needs_human in (0, 1)),
+          created_at text not null${has("result_state") ? ", result_state text" : ""}${has("legacy_duplicate") ? ", legacy_duplicate integer not null default 0" : ""}
+        )`);
+        const list = ["rowid", ...cols].join(", ");
+        this.db.exec(`insert into mesh_messages_new (${list}) select ${list} from mesh_messages`);
+        this.db.exec("drop table mesh_messages");
+        this.db.exec("alter table mesh_messages_new rename to mesh_messages");
+        this.db.exec("create index if not exists mesh_messages_thread_created_id_idx on mesh_messages (thread_id, created_at desc, id desc)");
+        if (has("legacy_duplicate")) {
+          this.db.exec(`create unique index if not exists mesh_messages_id_uniq
+            on mesh_messages(thread_id, from_x_user_id, json_extract(message, '$.messageId')) where legacy_duplicate = 0`);
+        }
+        const bad = this.all("pragma foreign_key_check(mesh_messages)");
+        if (bad.length) throw new Error("mesh_messages rebuild broke a foreign key.");
+      });
+    } finally {
+      this.db.exec("pragma foreign_keys = ON");
+    }
   }
 
   /** What the usage counters looked like when the store was opened, and what bringing them up to date took (for the start-up log). */
@@ -674,9 +725,10 @@ export class SqliteStore implements Store {
       const at = this.stamp();
       const row = thread(
         this.must(
-          `insert into mesh_threads (id, goal, proposer_x_user_id, participants, accepted_by, status, created_at, updated_at)
-           values (?, ?, ?, ?, ?, ?, ?, ?) returning *`,
+          `insert into mesh_threads (id, goal, proposer_x_user_id, participants, accepted_by, status, created_at, updated_at, scope, handoff)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning *`,
           first?.id ?? randomUUID(), t.goal, t.proposer_x_user_id, JSON.stringify(t.participants), JSON.stringify(t.accepted_by), t.status, at, at,
+          t.scope ? JSON.stringify(t.scope) : null, t.handoff ? JSON.stringify(t.handoff) : null,
         ),
       )!;
       const add = this.db.prepare("insert or ignore into mesh_thread_participants (x_user_id, thread_id) values (?, ?)");
@@ -706,6 +758,19 @@ export class SqliteStore implements Store {
     if (patch.status !== undefined) {
       sets.push("status = ?");
       params.push(patch.status);
+    }
+    if (patch.goal !== undefined) {
+      sets.push("goal = ?");
+      params.push(patch.goal);
+    }
+    if (patch.scope !== undefined) {
+      sets.push("scope = ?");
+      params.push(patch.scope === null ? null : JSON.stringify(patch.scope));
+    }
+    for (const col of ["scope_version", "counter_count"] as const) {
+      if (patch[col] === undefined) continue;
+      sets.push(`${col} = ?`);
+      params.push(patch[col]!);
     }
     // The new stamp is always later than the one compared against, so a writer holding the old
     // value can never match again, whichever process wrote. The UPDATE itself is atomic.
@@ -767,9 +832,8 @@ export class SqliteStore implements Store {
       for (const [user, version] of Object.entries(change.versions ?? {})) {
         if (this.get("select updated_at from mesh_agents where x_user_id = ?", user)?.updated_at !== version) throw staleAgent();
       }
-      const t = Object.keys(change.patch).length
-        ? this.patchThread(m.thread_id, change.patch, change.expected)
-        : thread(this.get("select * from mesh_threads where id = ? and updated_at = ?", m.thread_id, change.expected));
+      // Every new message bumps updated_at, so threads with fresh messages sort as recently updated.
+      const t = this.patchThread(m.thread_id, change.patch, change.expected);
       if (!t) throw staleThread();
       state = JSON.stringify(threadState(t));
     }
@@ -1101,6 +1165,28 @@ export class SqliteStore implements Store {
     return memPruned + Number(this.run(() => this.stmt("delete from mesh_rate_limits where expires_at <= ?").run(nowMs)).changes);
   }
 
+  async getSeen(xUserId: string, threadIds: string[]) {
+    const out: Record<string, string> = {};
+    if (!threadIds.length) return out;
+    const rows = this.all(
+      `select thread_id, seen_at from mesh_thread_seen where x_user_id = ? and thread_id in (${threadIds.map(() => "?").join(",")})`,
+      xUserId, ...threadIds,
+    );
+    for (const r of rows) out[String(r.thread_id)] = String(r.seen_at);
+    return out;
+  }
+  async markSeen(xUserId: string, threadIds: string[], seenAt: string) {
+    if (!threadIds.length) return;
+    this.tx(() => {
+      for (const id of threadIds) {
+        this.db.prepare(
+          `insert into mesh_thread_seen (x_user_id, thread_id, seen_at) values (?, ?, ?)
+           on conflict (x_user_id, thread_id) do update set seen_at = excluded.seen_at where excluded.seen_at > mesh_thread_seen.seen_at`,
+        ).run(xUserId, id, seenAt);
+      }
+    });
+  }
+
   // ---- pruning & storage cap ----
   async getTotalStoredBytes() {
     return Number(this.must("select coalesce(sum(stored_bytes), 0) as total from mesh_agents").total);
@@ -1274,6 +1360,10 @@ function thread(r: Row | undefined): Thread | null {
     declined_by: JSON.parse(String(r.declined_by)) as string[],
     left_by: JSON.parse(String(r.left_by)) as string[],
     status: r.status as ThreadStatus,
+    scope: r.scope === null || r.scope === undefined ? null : (JSON.parse(String(r.scope)) as Thread["scope"]),
+    scope_version: r.scope_version === null || r.scope_version === undefined ? 1 : Number(r.scope_version),
+    counter_count: r.counter_count === null || r.counter_count === undefined ? 0 : Number(r.counter_count),
+    handoff: r.handoff === null || r.handoff === undefined ? null : (JSON.parse(String(r.handoff)) as Thread["handoff"]),
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };

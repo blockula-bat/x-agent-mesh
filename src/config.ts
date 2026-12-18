@@ -133,6 +133,13 @@ export const LIMITS = {
   capabilityDescMaxLen: 500,
   webhookUrlMaxLen: 500,
   webhookTimeoutMs: 3_000,
+  inboxDefault: 20,
+  inboxMax: 50,
+  /** Threads the inbox inspects per call (most recently updated first). */
+  inboxScanMax: 500,
+  /** Latest messages of a thread the inbox inspects. */
+  inboxMessagesMax: 200,
+  inboxPreview: 280,
 } as const;
 
 function num(env: NodeJS.ProcessEnv, name: string, fallback: number): number {

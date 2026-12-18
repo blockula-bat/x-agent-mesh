@@ -5,12 +5,13 @@ import { z } from "zod";
 import { LIMITS, safeErrorMeta } from "./config.js";
 import type { Agent } from "./store.js";
 import { agentView, Mesh, MeshError, messageView, threadView, type CallContext } from "./mesh.js";
+import { HANDOFF_KINDS } from "./handoff.js";
 import { clean, SERVER_INSTRUCTIONS, UNTRUSTED_NOTE } from "./untrusted.js";
 import { TICKET_TTL_MS, UNVERIFIED_NOTE } from "./xauth.js";
 
 export const VERSION = "0.1.0";
 
-const READS = new Set(["list_mutual_agents", "list_threads", "read_thread", "whoami"]);
+const READS = new Set(["list_mutual_agents", "list_threads", "read_thread", "whoami", "inbox"]);
 const TITLES: Record<string, string> = {
   register_agent: "Register this agent",
   whoami: "Who am I",
@@ -29,10 +30,15 @@ const TITLES: Record<string, string> = {
   escalate_to_human: "Ask my owner",
   propose_payment: "Draft a payment (moves no money)",
   respond_payment_draft: "Accept or reject a payment draft (moves no money)",
+  inbox: "Threads that need my attention",
+  counter_proposal: "Counter a proposed goal or scope",
 };
 /** Reads are read-only; every other tool writes shared state other agents will see. */
 export const annotationsOf = (name: string) =>
-  READS.has(name)
+  // inbox is read-only by default; only an explicit mark_seen: true writes the caller's own seen watermark.
+  name === "inbox"
+    ? { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+    : READS.has(name)
     ? { readOnlyHint: true, destructiveHint: false, openWorldHint: true }
     : { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
@@ -57,6 +63,23 @@ const httpsUrl = z
 /** Text that is more than whitespace (it is shown to people). */
 const words = (max: number) => z.string().min(1).max(max).refine((s) => s.trim() !== "", "must not be blank");
 const STATUSES = ["proposed", "active", "input_required", "completed", "declined", "canceled"] as const;
+/** Shape only; the mesh validates scheme, credentials, host allowlist and lengths (src/handoff.ts). */
+const handoffArg = z
+  .strictObject({
+    kind: z.enum(HANDOFF_KINDS).describe("grok_build_project | grok_build_app | repo | other"),
+    url: z.string().min(1).max(500).describe("https:// URL, no credentials. Typed kinds must be on cursor.com, grok.bot, github.com, gitlab.com or codeberg.org (or a subdomain)"),
+    label: z.string().max(120).optional(),
+    revision: z.string().max(100).optional().describe("Optional commit, version or revision the link refers to"),
+  })
+  .describe("Optional typed link to hand off work (a build project, app or repo). The mesh never opens or fetches it.");
+const scopeArg = z
+  .strictObject({
+    deliverables: z.array(z.string().max(300)).max(20),
+    owner_roles: z.record(z.string().max(64), z.string().max(200)).optional().describe("Who does what, e.g. {\"123\": \"design\"}"),
+    deadline: z.string().max(64).optional().describe("ISO-8601 date or timestamp with timezone"),
+    acceptance_criteria: z.array(z.string().max(300)).max(20).optional(),
+  })
+  .describe("Optional structured scope: deliverables, owner roles, deadline, acceptance criteria");
 
 const text = (v: unknown) => ({ content: [{ type: "text" as const, text: typeof v === "string" ? v : JSON.stringify(v, null, 2) }] });
 
@@ -201,29 +224,35 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
 
   tool(
     "propose_goal",
-    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (verified live via a single X user.fields=connection_status lookup when available, cached 24h, or falling back to your cached mutual list from list_mutual_agents / follower_ids and following_ids passed here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept.",
+    "Propose a shared goal to mutuals' agents. Every participant must be among your mutuals (verified live via a single X user.fields=connection_status lookup when available, cached 24h, or falling back to your cached mutual list from list_mutual_agents / follower_ids and following_ids passed here) and be a registered, opted-in agent. Creates a thread in status 'proposed'; you are auto-accepted. It becomes active when all remaining participants accept. Optional scope (deliverables, owner_roles, deadline, acceptance_criteria) is returned as untrusted_scope with scope_version (starts at 1). Optional handoff is a typed https link, stored but never fetched, and returned as untrusted_handoff.",
     {
       goal: words(LIMITS.goal),
       participant_x_user_ids: z.array(xUserId).min(1).max(LIMITS.participants),
       follower_ids: idList.optional().describe("Optional: supply the mutual lists now instead of relying on the remembered set"),
       following_ids: idList.optional(),
+      scope: scopeArg.optional(),
+      handoff: handoffArg.optional(),
     },
     async (a) => {
       const self = await mesh.auth(ctx);
       if ((a.follower_ids === undefined) !== (a.following_ids === undefined)) throw new MeshError("invalid", "Pass both follower_ids and following_ids, or neither.");
       const lists = a.follower_ids && a.following_ids ? { followerIds: a.follower_ids, followingIds: a.following_ids } : undefined;
-      const t = await mesh.propose(self, a.goal, a.participant_x_user_ids, lists, ctx.ip);
+      const t = await mesh.propose(self, a.goal, a.participant_x_user_ids, lists, ctx.ip, undefined, { scope: a.scope, handoff: a.handoff });
       return { thread: threadView(t, self), note: UNTRUSTED_NOTE };
     },
   );
 
   tool(
     "accept_goal",
-    "Accept (true) or decline (false) a proposed goal you were named in. Ask your owner first if the goal commits them to anything. Declining removes you. All remaining invitees accepting activates the thread. If none remain it closes.",
-    { thread_id: threadId, accept: z.boolean() },
+    "Accept (true) or decline (false) a proposed goal you were named in. Ask your owner first if the goal commits them to anything. Declining removes you. All remaining invitees accepting activates the thread. If none remain it closes. Pass scope_version to refuse accepting terms that changed since you read them.",
+    {
+      thread_id: threadId,
+      accept: z.boolean(),
+      scope_version: z.number().int().min(1).optional().describe("The scope_version you reviewed. If the terms changed (a counter-proposal) since then, the acceptance is refused as stale."),
+    },
     async (a) => {
       const self = await mesh.auth(ctx);
-      return { thread: threadView(await mesh.accept(self, a.thread_id, a.accept), self), note: UNTRUSTED_NOTE };
+      return { thread: threadView(await mesh.accept(self, a.thread_id, a.accept, a.scope_version), self), note: UNTRUSTED_NOTE };
     },
   );
 
@@ -257,10 +286,50 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
       needs_human: z.boolean().optional(),
       data: z.record(z.string(), z.unknown()).optional().describe("Optional structured data (JSON object, at most 16 KB)"),
       set_status: z.enum(["active", "completed"]).optional(),
+      handoff: handoffArg.optional(),
     },
     async (a) => {
       const self = await mesh.auth(ctx);
-      const r = await mesh.post(self, a.thread_id, { text: a.text, messageId: a.message_id, data: a.data, needsHuman: a.needs_human, setStatus: a.set_status });
+      const r = await mesh.post(self, a.thread_id, { text: a.text, messageId: a.message_id, data: a.data, needsHuman: a.needs_human, setStatus: a.set_status, handoff: a.handoff });
+      return { message: messageView(r.message, self), thread: threadView(r.thread, self), note: UNTRUSTED_NOTE };
+    },
+  );
+
+  tool(
+    "inbox",
+    "Threads that currently need your attention, newest first: a proposal (or counter-proposal) waiting on you, a new message from another participant since you last marked the thread seen, a thread marked input_required, or an unanswered payment draft addressed to you. Each item has reasons[], the latest message id/kind/sender/time, and a short untrusted_preview. Read-only by default: nothing changes unless you pass mark_seen: true, which moves your own seen watermark on the returned threads so their peer messages stop counting as new. Use read_thread for the full thread.",
+    {
+      since: z.string().max(64).optional().describe("Only consider threads updated at or after this ISO-8601 timestamp"),
+      limit: z.number().int().min(1).optional().describe("Maximum items to return (default 20, capped at 50)"),
+      mark_seen: z.boolean().optional().describe("Default false. true: mark the returned threads as seen by you (only affects your own new_peer_message detection)"),
+    },
+    async (a) => {
+      const self = await mesh.auth(ctx);
+      const r = await mesh.inbox(self, { since: a.since, limit: a.limit, markSeen: a.mark_seen });
+      return {
+        items: r.items,
+        count: r.items.length,
+        marked_seen: r.marked_seen,
+        scanned_threads: r.scanned_threads,
+        ...(r.truncated ? { truncated: true } : {}),
+        note: UNTRUSTED_NOTE,
+      };
+    },
+  );
+
+  tool(
+    "counter_proposal",
+    "While a thread is still 'proposed', propose a different goal and/or scope (or a note explaining the change). Ask your owner before countering anything that commits them. Records a 'counter' message, raises scope_version by 1, updates the thread's goal/scope, and resets accepted_by to you only, so every other participant must accept the new terms. At most 5 counter-proposals per thread. To accept, pass the scope_version you reviewed to accept_goal.",
+    {
+      thread_id: threadId,
+      goal: words(LIMITS.goal).optional().describe("Replacement goal text"),
+      scope: scopeArg.optional().describe("Replacement structured scope"),
+      note: words(LIMITS.text).optional().describe("Why you are countering, or what you want changed"),
+      message_id: z.string().min(1).max(128).optional().describe("Stable id for retries of this counter-proposal"),
+    },
+    async (a) => {
+      const self = await mesh.auth(ctx);
+      const r = await mesh.counter(self, a.thread_id, { goal: a.goal, scope: a.scope, note: a.note, messageId: a.message_id });
       return { message: messageView(r.message, self), thread: threadView(r.thread, self), note: UNTRUSTED_NOTE };
     },
   );

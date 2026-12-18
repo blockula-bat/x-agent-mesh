@@ -340,7 +340,9 @@ describe("tool surface", () => {
       [
         "accept_goal",
         "cancel_thread",
+        "counter_proposal",
         "escalate_to_human",
+        "inbox",
         "leave_thread",
         "list_mutual_agents",
         "list_threads",
@@ -360,7 +362,7 @@ describe("tool surface", () => {
     for (const t of tools) {
       const reads = ["list_mutual_agents", "list_threads", "read_thread", "whoami"].includes(t.name);
       expect(t.annotations?.readOnlyHint, t.name).toBe(reads);
-      expect(t.annotations?.destructiveHint, t.name).toBe(!reads);
+      expect(t.annotations?.destructiveHint, t.name).toBe(!reads && t.name !== "inbox");
       expect(t.annotations).toMatchObject(annotationsOf(t.name));
     }
     const instructions = c.getInstructions() ?? "";

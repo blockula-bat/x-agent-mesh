@@ -12,7 +12,11 @@ export { createNeonPostgresExecutor, POSTGRES_MEMORY_RATE_SCOPES, PostgresStore,
 export { MESSAGE_OVERHEAD_BYTES, messageBytes, StoreError, THREAD_OVERHEAD_BYTES, threadBytes, type StoreErrorCode, type WriteOptions } from "./store-shared.js";
 
 export type ThreadStatus = "proposed" | "active" | "input_required" | "completed" | "declined" | "canceled";
-export type MessageKind = "proposal" | "accept" | "decline" | "update" | "escalation" | "payment_draft" | "status";
+export type MessageKind = "proposal" | "accept" | "decline" | "update" | "escalation" | "payment_draft" | "status" | "counter";
+
+import type { Handoff } from "./handoff.js";
+import type { Scope } from "./scope.js";
+export type { Handoff, Scope };
 
 export interface AgentCapabilities {
   tags: string[];
@@ -70,6 +74,14 @@ export interface Thread {
   declined_by: string[];
   left_by: string[];
   status: ThreadStatus;
+  /** Structured scope of the goal, or null. Changed only by counter-proposals. */
+  scope?: Scope | null;
+  /** Starts at 1 and increases by 1 with every counter-proposal. */
+  scope_version?: number;
+  /** Counter-proposals recorded on this thread. */
+  counter_count?: number;
+  /** The handoff link given with the proposal, or null. */
+  handoff?: Handoff | null;
   created_at: string;
   updated_at: string;
 }
@@ -90,21 +102,34 @@ export interface StoredMessage {
 export type NewAgent = Pick<Agent, "x_user_id" | "x_handle" | "agent_card_url" | "display_name" | "owner_opt_in" | "opted_in_at" | "api_key_hash">;
 /** `x_verified` and X OAuth token fields are set only by the X OAuth callback (src/xauth.ts) and cleared on handle change, unlink, ban, or token revocation. */
 export type AgentPatch = Partial<Pick<Agent, "x_handle" | "agent_card_url" | "display_name" | "capabilities" | "webhook_url" | "webhook_secret" | "owner_opt_in" | "opted_in_at" | "api_key_hash" | "x_verified" | "x_oauth_token_enc" | "x_oauth_scopes" | "x_oauth_expires_at" | "created_at" | "ban_reason" | "quota_bytes">>;
-export type NewThread = Pick<Thread, "goal" | "proposer_x_user_id" | "participants" | "accepted_by" | "status">;
-export type ThreadPatch = Partial<Pick<Thread, "accepted_by" | "declined_by" | "left_by" | "status">>;
+export type NewThread = Pick<Thread, "goal" | "proposer_x_user_id" | "participants" | "accepted_by" | "status"> & Partial<Pick<Thread, "scope" | "handoff">>;
+export type ThreadPatch = Partial<Pick<Thread, "accepted_by" | "declined_by" | "left_by" | "status" | "goal" | "scope" | "scope_version" | "counter_count">>;
 export type ThreadState = Pick<Thread, "status" | "accepted_by" | "declined_by" | "left_by" | "updated_at">;
 export function threadState({ status, accepted_by, declined_by, left_by, updated_at }: Thread): ThreadState {
   return { status, accepted_by, declined_by, left_by, updated_at };
 }
+/**
+ * Membership change. Before any counter-proposal the proposer counts as agreed (they proposed it).
+ * After a counter-proposal, accepted_by holds only the countering agent, so the proposer must accept
+ * the new terms too, and the thread activates only when every remaining participant has accepted.
+ */
 export function participation(t: Thread, id: string, decision: "accept" | "decline" | "leave"): ThreadPatch {
   const accepted_by = t.accepted_by.filter((p) => p !== id);
   if (decision === "accept") accepted_by.push(id);
   const declined_by = decision === "decline" ? [...t.declined_by, id] : t.declined_by;
   const left_by = decision === "leave" ? [...t.left_by, id] : t.left_by;
-  const remaining = t.participants.filter((p) => p !== t.proposer_x_user_id && !declined_by.includes(p) && !left_by.includes(p));
+  const countered = (t.counter_count ?? 0) > 0;
+  const status0 = t.status;
+  // Participants still in the thread.
+  const active = t.participants.filter((p) => !declined_by.includes(p) && !left_by.includes(p));
+  // Before any counter-proposal the proposer counts as agreed, and the thread closes only when no
+  // invitee remains. Afterwards everyone still in (the proposer too) must agree to the new terms,
+  // so fewer than two participants left means nobody is left to agree: close it.
+  const required = countered ? active : active.filter((p) => p !== t.proposer_x_user_id);
+  const open = status0 === "active" || status0 === "proposed" || status0 === "input_required";
   let status = t.status;
-  if (!remaining.length && (status === "active" || status === "proposed" || status === "input_required")) status = "declined";
-  else if (status === "proposed" && remaining.every((p) => accepted_by.includes(p))) status = "active";
+  if (open && (countered ? active.length < 2 : required.length === 0)) status = "declined";
+  else if (status === "proposed" && required.every((p) => accepted_by.includes(p))) status = "active";
   return { accepted_by, declined_by, left_by, status };
 }
 
@@ -265,6 +290,12 @@ export interface Store extends RateStore {
   pruneMutualCache(beforeIso: string): Promise<number>;
   pruneLiveMutuals(beforeIso: string): Promise<number>;
   pruneRateLimits(nowMs: number): Promise<number>;
+
+  // ---- inbox seen watermarks ----
+  /** Per (agent, thread) seen watermark, as ISO-8601 UTC. Threads never marked are absent. */
+  getSeen(xUserId: string, threadIds: string[]): Promise<Record<string, string>>;
+  /** Moves each watermark forward to `seenAt` (never backward). */
+  markSeen(xUserId: string, threadIds: string[], seenAt: string): Promise<void>;
 }
 
 /** A single-use registration invite. Only the SHA-256 of the token is stored. */
@@ -383,7 +414,7 @@ export class MemoryStore implements Store {
     if (first && t.participants.some((id) => this.agents.get(id)?.updated_at !== first.versions[id])) throw staleAgent();
     this.count(t.proposer_x_user_id, threadBytes(t) + (first ? messageBytes(first.message) : 0), opts);
     const at = this.stamp();
-    const row: Thread = { id: first?.id ?? randomUUID(), declined_by: [], left_by: [], created_at: at, updated_at: at, ...clone(t) };
+    const row: Thread = { id: first?.id ?? randomUUID(), declined_by: [], left_by: [], scope: null, scope_version: 1, counter_count: 0, handoff: null, created_at: at, updated_at: at, ...clone(t) };
     if (first) this.messages.push({
       id: randomUUID(), thread_id: row.id, from_x_user_id: row.proposer_x_user_id, kind: "proposal",
       needs_human: false, created_at: this.stamp(), message: clone(first.message), result_state: clone(threadState(row)),
@@ -440,7 +471,8 @@ export class MemoryStore implements Store {
     }
     if (change && change.expected !== t?.updated_at) throw staleThread();
     this.count(m.from_x_user_id, messageBytes(m.message), opts);
-    if (change && t && Object.keys(change.patch).length) Object.assign(t, clone(change.patch), { updated_at: this.stamp() });
+    // Every new message bumps updated_at, so threads with fresh messages sort as recently updated.
+    if (change && t) Object.assign(t, clone(change.patch), { updated_at: this.stamp() });
     const row: StoredMessage = { ...clone(m), id: m.id ?? randomUUID(), created_at: this.stamp() };
     if (change && t) row.result_state = clone(threadState(t));
     this.messages.push(row);
@@ -738,6 +770,23 @@ export class MemoryStore implements Store {
       }
     }
     return n;
+  }
+
+  private seen = new Map<string, string>();
+  async getSeen(xUserId: string, threadIds: string[]) {
+    const out: Record<string, string> = {};
+    for (const id of threadIds) {
+      const v = this.seen.get(`${xUserId}|${id}`);
+      if (v) out[id] = v;
+    }
+    return out;
+  }
+  async markSeen(xUserId: string, threadIds: string[], seenAt: string) {
+    for (const id of threadIds) {
+      const k = `${xUserId}|${id}`;
+      const prev = this.seen.get(k);
+      if (!prev || prev < seenAt) this.seen.set(k, seenAt);
+    }
   }
 
   // ---- pruning & storage cap ----
@@ -1126,6 +1175,21 @@ export class SupabaseStore implements Store {
   }
   async pruneRateLimits(nowMs: number) {
     return many<{ key: string }>(await this.db.from("mesh_rate_limits").delete().lte("expires_at", nowMs).select("key")).length;
+  }
+
+  async getSeen(xUserId: string, threadIds: string[]) {
+    const ids = threadIds.filter((id) => UUID_RE.test(id));
+    if (!ids.length || !/^\d{1,20}$/.test(xUserId)) return {};
+    const rows = many<{ thread_id: string; seen_at: string }>(
+      await this.db.from("mesh_thread_seen").select("thread_id, seen_at").eq("x_user_id", xUserId).in("thread_id", ids),
+    );
+    return Object.fromEntries(rows.map((r) => [r.thread_id, String(r.seen_at)]));
+  }
+  async markSeen(xUserId: string, threadIds: string[], seenAt: string) {
+    if (!threadIds.length) return;
+    must(
+      await this.db.rpc("mesh_mark_seen", { p_x_user_id: xUserId, p_thread_ids: threadIds.filter((id) => UUID_RE.test(id)), p_seen_at: seenAt }),
+    );
   }
 
   // ---- pruning & storage cap ----
