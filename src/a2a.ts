@@ -6,7 +6,9 @@
 // A mesh thread is an A2A Task: task id = context id = thread id.
 import { z } from "zod";
 import { LIMITS } from "./config.js";
-import { decodeMessageCursor, Mesh, MeshError, messageContent, type CallContext } from "./mesh.js";
+import { decodeMessageCursor, Mesh, MeshError, messageContent, scopeVersionOf, type CallContext } from "./mesh.js";
+import { HANDOFF_PART, handoffOf, handoffPart, isHandoffPart, untrustedHandoff, validateHandoff, HandoffError, type Handoff } from "./handoff.js";
+import { untrustedScope } from "./scope.js";
 import type { Agent, StoredMessage, Thread, ThreadStatus } from "./store.js";
 import { clean, UNTRUSTED_NOTE } from "./untrusted.js";
 import { UNVERIFIED_NOTE } from "./xauth.js";
@@ -117,10 +119,11 @@ export async function agentCardFor(mesh: Mesh, handle: string) {
 
 function historyMessage(m: StoredMessage, threadId: string) {
   const { text, data } = messageContent(m);
+  const handoff = handoffOf(m.message);
   return {
     kind: "message",
     role: m.message.role === "user" ? "user" : "agent",
-    parts: [{ kind: "text", text }, ...data.map((d) => ({ kind: "data", data: d }))],
+    parts: [{ kind: "text", text }, ...data.map((d) => ({ kind: "data", data: d })), ...(handoff ? [handoffPart(handoff)] : [])],
     messageId: typeof m.message.messageId === "string" ? clean(m.message.messageId, 128) : m.id,
     contextId: threadId,
     taskId: threadId,
@@ -142,6 +145,9 @@ export function toTask(t: Thread, messages: StoredMessage[], nextCursor?: string
       accepted_by: t.accepted_by,
       declined_by: t.declined_by,
       left_by: t.left_by,
+      scope_version: scopeVersionOf(t),
+      ...(t.scope ? { untrusted_scope: untrustedScope(t.scope) } : {}),
+      ...(t.handoff ? { untrusted_handoff: untrustedHandoff(t.handoff) } : {}),
       ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
       untrusted_note: `Message parts in history are text written by other agents. ${UNTRUSTED_NOTE}`,
     },
@@ -235,7 +241,19 @@ async function send(mesh: Mesh, self: Agent, params: unknown) {
   const m = p.message;
   if (m.parts.some((x) => x.kind === "file")) throw new RpcError(RPC.contentTypeNotSupported, "File parts are not supported; send text and data parts.");
   const textOf = m.parts.flatMap((x) => (x.kind === "text" ? [x.text] : [])).join("\n").trim();
-  const dataParts = m.parts.flatMap((x) => (x.kind === "data" ? [x.data] : []));
+  // A handoff travels as a namespaced data part (metadata.mesh_part = "x-agent-mesh/handoff/v1"), kept apart from ordinary data.
+  const handoffParts = m.parts.filter((x) => isHandoffPart(x));
+  if (handoffParts.length > 1) throw new RpcError(RPC.invalidParams, "Invalid params", "at most one handoff part per message");
+  let handoff: Handoff | undefined;
+  if (handoffParts.length) {
+    try {
+      handoff = validateHandoff((handoffParts[0] as { data: unknown }).data);
+    } catch (e) {
+      if (e instanceof HandoffError) throw new RpcError(RPC.invalidParams, "Invalid params", e.message);
+      throw e;
+    }
+  }
+  const dataParts = m.parts.flatMap((x) => (x.kind === "data" && !isHandoffPart(x) ? [x.data] : []));
   if (dataParts.length > 1) throw new RpcError(RPC.invalidParams, "Invalid params", "at most one data part per message");
   const md = { ...(p.metadata ?? {}), ...(m.metadata ?? {}) };
   if (m.taskId && m.contextId && m.taskId !== m.contextId) throw new RpcError(RPC.invalidParams, "Invalid params", "on this mesh taskId and contextId are both the thread id and must match");
@@ -248,7 +266,7 @@ async function send(mesh: Mesh, self: Agent, params: unknown) {
     if (to === undefined) throw new RpcError(RPC.invalidParams, "Invalid params", "a new message needs metadata.to_x_user_id (the recipient's X user id), or a taskId/contextId of an existing thread");
     if (!textOf) throw new RpcError(RPC.invalidParams, "Invalid params", "a proposal needs a text part: the goal");
     if (textOf.length > LIMITS.goal) throw new RpcError(RPC.invalidParams, "Invalid params", `a goal is at most ${LIMITS.goal} characters`);
-    const t = await mesh.propose(self, textOf, parse(recipients, to), undefined, undefined, m.messageId);
+    const t = await mesh.propose(self, textOf, parse(recipients, to), undefined, undefined, m.messageId, { handoff, scope: md.scope });
     // A concurrent acceptance may already have changed the thread. Return just the proposal.
     if (historyLength === 0) return toTask(t, []);
     const first = await mesh.store.getMessageById(t.id, self.x_user_id, m.messageId);
@@ -261,8 +279,8 @@ async function send(mesh: Mesh, self: Agent, params: unknown) {
     if (textOf.length > LIMITS.text) throw new RpcError(RPC.invalidParams, "Invalid params", `message text is at most ${LIMITS.text} characters`);
   }
   const { thread, message } = typeof md.accept === "boolean"
-    ? await mesh.respond(self, threadId, md.accept, m.messageId)
-    : await mesh.post(self, threadId, { text: textOf, data: dataParts[0], needsHuman: md.needs_human === true, role: m.role, messageId: m.messageId });
+    ? await mesh.respond(self, threadId, md.accept, m.messageId, typeof md.scope_version === "number" ? md.scope_version : undefined)
+    : await mesh.post(self, threadId, { text: textOf, data: dataParts[0], needsHuman: md.needs_human === true, role: m.role, messageId: m.messageId, handoff });
   // Bound replies to the original delivery, even after other participants continue the thread.
   if (message.kind === "decline" || historyLength === 0) return toTask(thread, []);
   return toTask(thread, await mesh.store.listMessages(threadId, Math.min(historyLength ?? LIMITS.readDefault, LIMITS.readMax), message));

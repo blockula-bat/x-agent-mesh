@@ -360,6 +360,19 @@ export class PostgresStore implements Store {
       sets.push(`status = $${idx++}`);
       params.push(patch.status);
     }
+    if (patch.goal !== undefined) {
+      sets.push(`goal = $${idx++}`);
+      params.push(patch.goal);
+    }
+    if (patch.scope !== undefined) {
+      sets.push(`scope = $${idx++}::jsonb`);
+      params.push(patch.scope === null ? null : JSON.stringify(patch.scope));
+    }
+    for (const col of ["scope_version", "counter_count"] as const) {
+      if (patch[col] === undefined) continue;
+      sets.push(`${col} = $${idx++}`);
+      params.push(patch[col]);
+    }
     sets.push("updated_at = mesh_next_ts((select max(updated_at) from mesh_threads))");
     const idParam = idx++;
     const tsParam = idx++;
@@ -707,6 +720,23 @@ export class PostgresStore implements Store {
     return wait;
   }
 
+  async getSeen(xUserId: string, threadIds: string[]) {
+    const ids = threadIds.filter((id) => UUID_RE.test(id));
+    if (!ids.length) return {};
+    const res = await this.query("select thread_id, seen_at from mesh_thread_seen where x_user_id = $1 and thread_id = any($2::uuid[])", [xUserId, ids]);
+    return Object.fromEntries(res.rows.map((r) => [String(r.thread_id), toIso(r.seen_at)]));
+  }
+  async markSeen(xUserId: string, threadIds: string[], seenAt: string) {
+    const ids = threadIds.filter((id) => UUID_RE.test(id));
+    if (!ids.length) return;
+    await this.query(
+      `insert into mesh_thread_seen (x_user_id, thread_id, seen_at)
+       select $1, t.id, $3::timestamptz from mesh_threads t where t.id = any($2::uuid[])
+       on conflict (x_user_id, thread_id) do update set seen_at = excluded.seen_at where excluded.seen_at > mesh_thread_seen.seen_at`,
+      [xUserId, ids, seenAt],
+    );
+  }
+
   async pruneRateLimits(nowMs: number) {
     let memPruned = 0;
     for (const scopeMap of this.memRateBuckets.values()) {
@@ -847,6 +877,10 @@ function thread(r: Row | undefined): Thread | null {
     declined_by: strArray(r.declined_by),
     left_by: strArray(r.left_by),
     status: r.status as ThreadStatus,
+    scope: r.scope === null || r.scope === undefined ? null : parseJson<Thread["scope"]>(r.scope),
+    scope_version: r.scope_version === null || r.scope_version === undefined ? 1 : Number(r.scope_version),
+    counter_count: r.counter_count === null || r.counter_count === undefined ? 0 : Number(r.counter_count),
+    handoff: r.handoff === null || r.handoff === undefined ? null : parseJson<Thread["handoff"]>(r.handoff),
     created_at: toIso(r.created_at),
     updated_at: toIso(r.updated_at),
   };
