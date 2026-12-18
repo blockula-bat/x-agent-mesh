@@ -60,7 +60,11 @@ begin
     select 1 from unnest(roster) as p(uid) left join public.mesh_agents a on a.x_user_id = p.uid
     where a.id is null or a.updated_at is distinct from (p_versions->>p.uid)::timestamptz
   ) then return jsonb_build_object('stale_agent', true); end if;
-  need := octet_length(p_thread->>'goal') + octet_length(array_to_json(roster)::text) + 256 + octet_length(p_body::text) + 128;
+  -- Count the thread-level scope and handoff too, matching threadBytes() in src/store-shared.ts.
+  need := octet_length(p_thread->>'goal') + octet_length(array_to_json(roster)::text)
+    + case when jsonb_typeof(p_thread->'scope') = 'object' then octet_length((p_thread->'scope')::text) else 0 end
+    + case when jsonb_typeof(p_thread->'handoff') = 'object' then octet_length((p_thread->'handoff')::text) else 0 end
+    + 256 + octet_length(p_body::text) + 128;
   select stored_bytes into used from public.mesh_agents where x_user_id = sender;
   if p_limit is not null and used + need > p_limit then
     return jsonb_build_object('used_bytes', used);

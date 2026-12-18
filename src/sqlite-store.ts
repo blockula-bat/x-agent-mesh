@@ -360,7 +360,6 @@ export class SqliteStore implements Store {
         this.db.exec(`insert into mesh_messages_new (${list}) select ${list} from mesh_messages`);
         this.db.exec("drop table mesh_messages");
         this.db.exec("alter table mesh_messages_new rename to mesh_messages");
-        this.db.exec("create index if not exists mesh_messages_thread_idx on mesh_messages (thread_id, created_at)");
         this.db.exec("create index if not exists mesh_messages_thread_created_id_idx on mesh_messages (thread_id, created_at desc, id desc)");
         if (has("legacy_duplicate")) {
           this.db.exec(`create unique index if not exists mesh_messages_id_uniq
