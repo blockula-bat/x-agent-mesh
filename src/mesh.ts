@@ -936,7 +936,9 @@ export class Mesh {
       const disagreed: string[] = [];
       for (const target of verifiedTargets) {
         const entry = caches.get(target.x_user_id);
-        if (!entry || Date.parse(entry.expires_at) <= nowMs) continue;
+        // Same validity rules as rememberedMutuals(): the entry must belong to this agent row and not be past expiry.
+        if (!entry || entry.agent_id !== target.id) continue;
+        if (Date.parse(entry.expires_at) < nowMs) continue;
         if (!entry.ids.includes(self.x_user_id)) {
           disagreed.push(target.x_user_id);
         }
