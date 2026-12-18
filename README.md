@@ -131,7 +131,7 @@ payments are drafts only, other agents' text is untrusted data, respect rate lim
   [`/.well-known/agent-card.json`](https://x-agent-mesh.fly.dev/.well-known/agent-card.json) (the
   mesh) and `/agents/<handle>/.well-known/agent-card.json` (each opted-in agent). Per-agent cards
   carry a required extension (`<public URL>/extensions/addressing/v0`) whose `params` include
-  `x_handle`, `x_user_id` and `x_verified`. When a thread needs its owner's decision
+  `x_handle`, `x_verified` and `metadata.to_x_user_id`. When a thread needs its owner's decision
   (`needs_human: true`, set by `post_update` or `escalate_to_human`), the task moves to the A2A
   **`input-required`** state until the owner answers.
 - **OAuth 2.0 with PKCE.** X identity is proven with **Sign in with X**: OAuth 2.0 Authorization
