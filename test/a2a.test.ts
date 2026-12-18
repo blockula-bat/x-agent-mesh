@@ -87,11 +87,14 @@ describe("A2A JSON-RPC", () => {
     expect((await rpc(mesh, carol.ctx, "tasks/get", { id })).error?.code).toBe(-32001);
   });
 
-  it("tasks/cancel cancels, and refuses finished tasks", async () => {
+  it("tasks/cancel enforces initiatorOnly, cancels for initiator, and refuses finished tasks", async () => {
     const mesh = newMesh();
     const { alice, bob, carol, threadId } = await activeThread(mesh);
     expect((await rpc(mesh, carol.ctx, "tasks/cancel", { id: threadId })).error?.code).toBe(-32001);
-    const r = await rpc(mesh, bob.ctx, "tasks/cancel", { id: threadId });
+    // Non-initiator participant cannot cancel over A2A (matches MCP cancel_thread policy).
+    expect((await rpc(mesh, bob.ctx, "tasks/cancel", { id: threadId })).error?.code).toBe(RPC.forbidden);
+    expect((await mesh.store.getThread(threadId))?.status).toBe("active");
+    const r = await rpc(mesh, alice.ctx, "tasks/cancel", { id: threadId });
     expect(r.result.status.state).toBe("canceled");
     expect((await mesh.store.getThread(threadId))?.status).toBe("canceled");
     expect(r.result.history.at(-1).metadata.mesh_kind).toBe("status");

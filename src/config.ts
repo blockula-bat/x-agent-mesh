@@ -209,11 +209,27 @@ function allowedOrigins(env: NodeJS.ProcessEnv, publicUrl: string): string[] | "
   return [...out];
 }
 
+/** Minimum length for high-entropy secrets (MESH_ADMIN_TOKEN, X_TOKEN_ENCRYPTION_KEY) when set. */
+export const MIN_SECRET_LENGTH = 32;
+
+/** Returns only error name and optional code (never message, stack, or request data) for safe server logs. */
+export function safeErrorMeta(err: unknown): string {
+  if (err instanceof Error) {
+    const name = err.name || "Error";
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" || typeof code === "number" ? `${name} (code=${code})` : name;
+  }
+  return typeof err;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
   const port = num(env, "PORT", 8787);
   const adminToken = env.MESH_ADMIN_TOKEN ?? "";
   if (env.MESH_REQUIRE_ADMIN_TOKEN === "1" && adminToken === "") {
     throw new Error("MESH_REQUIRE_ADMIN_TOKEN=1 but MESH_ADMIN_TOKEN is empty: refusing to start with open registration. Set the MESH_ADMIN_TOKEN secret.");
+  }
+  if (adminToken !== "" && adminToken.length < MIN_SECRET_LENGTH) {
+    throw new Error(`MESH_ADMIN_TOKEN must be at least ${MIN_SECRET_LENGTH} characters when set.`);
   }
   const publicUrl = baseUrl("MESH_PUBLIC_URL", (env.MESH_PUBLIC_URL || `http://localhost:${port}`).trim());
   const redirectUri = (env.X_REDIRECT_URI ?? "").trim() || `${publicUrl}/auth/x/callback`;
@@ -278,13 +294,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): MeshConfig {
       capacity: num(env, "MESH_X_FOLLOWS_GLOBAL_BURST", 60),
       refillPerSec: num(env, "MESH_X_FOLLOWS_GLOBAL_PER_15MIN", 60) / 900,
     },
-    xOAuth: {
-      clientId: (env.X_CLIENT_ID ?? "").trim(),
-      clientSecret: (env.X_CLIENT_SECRET ?? "").trim(),
-      redirectUri,
-      scopes,
-      tokenEncryptionKey: (env.X_TOKEN_ENCRYPTION_KEY ?? "").trim(),
-    },
+    xOAuth: (() => {
+      const tokenEncryptionKey = (env.X_TOKEN_ENCRYPTION_KEY ?? "").trim();
+      if (tokenEncryptionKey !== "" && tokenEncryptionKey.length < MIN_SECRET_LENGTH) {
+        throw new Error(`X_TOKEN_ENCRYPTION_KEY must be at least ${MIN_SECRET_LENGTH} characters when set.`);
+      }
+      return {
+        clientId: (env.X_CLIENT_ID ?? "").trim(),
+        clientSecret: (env.X_CLIENT_SECRET ?? "").trim(),
+        redirectUri,
+        scopes,
+        tokenEncryptionKey,
+      };
+    })(),
   };
 }
 

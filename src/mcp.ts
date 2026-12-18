@@ -2,7 +2,7 @@
 // stateless Streamable HTTP mode, or per process over stdio); `ctx` carries the caller's key.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { LIMITS } from "./config.js";
+import { LIMITS, safeErrorMeta } from "./config.js";
 import type { Agent } from "./store.js";
 import { agentView, Mesh, MeshError, messageView, threadView, type CallContext } from "./mesh.js";
 import { HANDOFF_KINDS } from "./handoff.js";
@@ -83,15 +83,15 @@ const scopeArg = z
 
 const text = (v: unknown) => ({ content: [{ type: "text" as const, text: typeof v === "string" ? v : JSON.stringify(v, null, 2) }] });
 
-export function errorResult(e: unknown) {
+export function errorResult(e: unknown, toolName?: string) {
   if (e instanceof MeshError) {
     return {
       ...text({ error: e.code, message: e.message, ...(e.retryAfterSeconds ? { retry_after_seconds: e.retryAfterSeconds } : {}), ...(e.details ?? {}) }),
       isError: true,
     };
   }
-  // Unexpected errors may quote credentials or stored data.
-  console.error("[x-agent-mesh] MCP tool failed");
+  // Unexpected errors may quote credentials or stored data; log only tool name + error name/code.
+  console.error(`[x-agent-mesh] MCP tool failed${toolName ? ` (${toolName})` : ""}: ${safeErrorMeta(e)}`);
   return { ...text({ error: "internal", message: "The mesh could not complete this request. Try again later." }), isError: true };
 }
 
@@ -115,7 +115,7 @@ export function buildMcpServer(mesh: Mesh, ctx: CallContext): McpServer {
       try {
         return text(await run(args));
       } catch (e) {
-        return errorResult(e);
+        return errorResult(e, name);
       }
     }) as never);
   }

@@ -1,4 +1,4 @@
--- x-agent-mesh Neon Postgres migration 0004: inbox seen watermarks, typed handoff links,
+-- x-agent-mesh Neon Postgres migration 0005: inbox seen watermarks, typed handoff links,
 -- structured scope and counter-proposals. Applied idempotently by scripts/migrate-neon.mjs.
 
 alter table mesh_threads

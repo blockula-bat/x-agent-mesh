@@ -48,7 +48,11 @@ describe("plugin files", () => {
       expect(f).toMatch(/^\d{14}_[a-z0-9_]+\.sql$/);
       const later = read(`supabase/migrations/${f}`);
       expect(later).toContain("NOT APPLIED ANYWHERE");
-      const statements = later.replace(/--.*$/gm, "");
+      let statements = later.replace(/--.*$/gm, "");
+      // 20261218000000 only drops two redundant indexes that the composite indexes cover (audit parity with Neon 0004).
+      if (f === "20261218000000_mesh_audit_indexes.sql") {
+        statements = statements.replace(/drop index if exists public\.mesh_(threads_updated_idx|messages_thread_idx);/gi, "");
+      }
       expect(statements).not.toMatch(/\b(drop\s+(table|column|index|schema)|delete\s+from|truncate)\b/i);
     }
     const sql = read("supabase/migrations/20261116000000_x_agent_mesh_v0.sql");

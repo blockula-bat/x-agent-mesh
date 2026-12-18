@@ -175,9 +175,9 @@ describe("persisted ephemeral state across store close/reopen", () => {
     expect(limitedReg.isError).toBe(true);
     expect(limitedReg.body.error).toBe("rate_limited");
 
-    // HTTP IP rate limit survived
-    const limitedHttp = await realFetch(`${base2}/.well-known/agent-card.json`);
-    expect(limitedHttp.status).toBe(429);
+    // High-frequency per-IP HTTP rate limit is kept in memory (matching PostgresStore) to avoid disk writes per request.
+    const freshHttp = await realFetch(`${base2}/.well-known/agent-card.json`);
+    expect(freshHttp.status).toBe(200);
 
     store2.close();
   });

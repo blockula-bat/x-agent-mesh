@@ -35,6 +35,8 @@ export interface WebhookDispatcherOptions {
   request?: HttpsRequestFn;
   lookup?: LookupFn;
   timeoutMs?: number;
+  dnsTimeoutMs?: number;
+  maxInflightPerAgent?: number;
   now?: () => number;
 }
 
@@ -45,6 +47,8 @@ export interface ResolvedWebhookTarget {
 
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".home.arpa"];
 const MAX_INFLIGHT = 200;
+const MAX_INFLIGHT_PER_AGENT = 10;
+const DNS_LOOKUP_TIMEOUT_MS = 2_000;
 
 function parseIpv4(ip: string): [number, number, number, number] | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
@@ -149,7 +153,7 @@ export const defaultLookup: LookupFn = async (hostname) => {
  * Validates that `raw` is a clean https:// URL targeting a public, non-private host,
  * resolves DNS once via `lookup`, and refuses if any resolved IP is blocked.
  */
-export async function resolveWebhookTarget(raw: string, lookup: LookupFn = defaultLookup): Promise<ResolvedWebhookTarget> {
+export async function resolveWebhookTarget(raw: string, lookup: LookupFn = defaultLookup, dnsTimeoutMs = DNS_LOOKUP_TIMEOUT_MS): Promise<ResolvedWebhookTarget> {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > LIMITS.webhookUrlMaxLen) {
     throw new Error(`Webhook URL must be 1–${LIMITS.webhookUrlMaxLen} characters.`);
   }
@@ -185,10 +189,19 @@ export async function resolveWebhookTarget(raw: string, lookup: LookupFn = defau
     throw new Error("Webhook URL host is not allowed.");
   }
   let records: Array<{ address: string; family?: number }>;
+  let dnsTimer: NodeJS.Timeout | undefined;
   try {
-    records = await lookup(host);
+    records = await Promise.race([
+      lookup(host),
+      new Promise<never>((_, reject) => {
+        dnsTimer = setTimeout(() => reject(new Error("DNS lookup timed out.")), dnsTimeoutMs);
+        dnsTimer.unref?.();
+      }),
+    ]);
   } catch {
     throw new Error("Webhook URL hostname could not be resolved.");
+  } finally {
+    if (dnsTimer) clearTimeout(dnsTimer);
   }
   if (!records.length || records.some((r) => isBlockedIp(r.address))) {
     throw new Error("Webhook URL resolves to a disallowed IP address.");
@@ -205,8 +218,8 @@ export async function resolveWebhookTarget(raw: string, lookup: LookupFn = defau
  * Validates that `raw` is a clean https:// URL targeting a public, non-private host.
  * Resolves DNS via `lookup` and refuses if any resolved IP is private, loopback, link-local, or reserved.
  */
-export async function validateWebhookUrl(raw: string, lookup: LookupFn = defaultLookup): Promise<string> {
-  return (await resolveWebhookTarget(raw, lookup)).url.toString();
+export async function validateWebhookUrl(raw: string, lookup: LookupFn = defaultLookup, dnsTimeoutMs = DNS_LOOKUP_TIMEOUT_MS): Promise<string> {
+  return (await resolveWebhookTarget(raw, lookup, dnsTimeoutMs)).url.toString();
 }
 
 export function generateWebhookSecret(): string {
@@ -223,30 +236,44 @@ export class WebhookDispatcher {
   private readonly requestFn: HttpsRequestFn;
   private readonly lookupFn: LookupFn;
   private readonly timeoutMs: number;
+  private readonly dnsTimeoutMs: number;
+  private readonly maxInflightPerAgent: number;
   private readonly now: () => number;
   private readonly inflight = new Set<Promise<void>>();
+  private readonly inflightByAgent = new Map<string, number>();
 
   constructor(opts: WebhookDispatcherOptions = {}) {
     this.fetchFn = opts.fetch;
     this.requestFn = opts.request ?? httpsRequest;
     this.lookupFn = opts.lookup ?? defaultLookup;
     this.timeoutMs = opts.timeoutMs ?? LIMITS.webhookTimeoutMs;
+    this.dnsTimeoutMs = opts.dnsTimeoutMs ?? DNS_LOOKUP_TIMEOUT_MS;
+    this.maxInflightPerAgent = opts.maxInflightPerAgent ?? MAX_INFLIGHT_PER_AGENT;
     this.now = opts.now ?? Date.now;
   }
 
   validateUrl(raw: string): Promise<string> {
-    return validateWebhookUrl(raw, this.lookupFn);
+    return validateWebhookUrl(raw, this.lookupFn, this.dnsTimeoutMs);
   }
 
   /**
    * Enqueues a single best-effort signed POST (no retries, short timeout, no redirects).
    * Never throws; errors are swallowed so webhook issues cannot affect thread operations.
    */
-  enqueue(target: { url: string; secret: string }, payload: WebhookPayload): void {
+  enqueue(target: { url: string; secret: string; agentKey?: string }, payload: WebhookPayload): void {
     if (this.inflight.size >= MAX_INFLIGHT) return;
+    const agentKey = target.agentKey ?? target.url;
+    const currentForAgent = this.inflightByAgent.get(agentKey) ?? 0;
+    if (currentForAgent >= this.maxInflightPerAgent) return;
+    this.inflightByAgent.set(agentKey, currentForAgent + 1);
     const task = this.deliver(target, payload).catch(() => {});
     this.inflight.add(task);
-    void task.finally(() => this.inflight.delete(task));
+    void task.finally(() => {
+      this.inflight.delete(task);
+      const next = (this.inflightByAgent.get(agentKey) ?? 1) - 1;
+      if (next <= 0) this.inflightByAgent.delete(agentKey);
+      else this.inflightByAgent.set(agentKey, next);
+    });
   }
 
   /** Waits for all in-flight webhook deliveries (useful in tests and graceful shutdown). */
@@ -259,7 +286,7 @@ export class WebhookDispatcher {
   private async deliver(target: { url: string; secret: string }, payload: WebhookPayload): Promise<void> {
     // Resolve and validate URL + DNS once right before delivery, then pin the validated IP(s)
     // at the socket layer so a second DNS lookup cannot rebind to a private/loopback address.
-    const resolved = await resolveWebhookTarget(target.url, this.lookupFn);
+    const resolved = await resolveWebhookTarget(target.url, this.lookupFn, this.dnsTimeoutMs);
     const rawBody = JSON.stringify(payload);
     const timestamp = String(Math.floor(this.now() / 1000));
     const signature = signWebhookPayload(target.secret, timestamp, rawBody);
