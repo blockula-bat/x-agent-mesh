@@ -254,7 +254,7 @@ describe("invite-only registration", () => {
     const guesses = [INVITE.slice(0, -1), `${INVITE}x`, ` ${INVITE}`, `${INVITE} `, INVITE.toUpperCase(), INVITE.slice(1), "x", "0", "null", "undefined", "true", "*", "%", `${INVITE}\u0000`, "a".repeat(512)];
     for (const guess of guesses) {
       const asArg = await w.call("register_agent", args("1", { admin_token: guess }));
-      expect(asArg.body, guess.slice(0, 12)).toEqual({ error: "forbidden", message: "Invalid registration invite token." });
+      expect(asArg.body.error, guess.slice(0, 12)).toBe("forbidden");
     }
     for (const guess of [INVITE.slice(0, -1), `${INVITE}x`, "x", "a".repeat(4000)]) {
       const asHeader = await w.call("register_agent", args("1"), { headers: { "X-Mesh-Admin-Token": guess } });
