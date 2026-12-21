@@ -164,7 +164,7 @@ describe("inbox peer preview (reported by @darkohh)", () => {
     expect(item).toMatchObject(PEER_NULL);
   });
 
-  it("reports a payment draft for me as the peer message while unanswered, and null once the thread is only listed for other reasons", async () => {
+  it("reports a payment draft for me as the peer message while unanswered, and null peer fields once only payment_draft_for_me remains", async () => {
     const mesh = new Mesh(new MemoryStore(), testConfig());
     const t = await activeThread(mesh);
     await call(mesh, t.bob.ctx, "inbox", { mark_seen: true });
@@ -175,6 +175,13 @@ describe("inbox peer preview (reported by @darkohh)", () => {
     expect(item.reasons).toContain("new_peer_message");
     expect(item.latest_peer_kind).toBe("payment_draft");
     expect(item.latest_peer_from_x_user_id).toBe("1");
+
+    // Bob marks seen while the draft is still unanswered: only payment_draft_for_me remains, peer fields null.
+    await call(mesh, t.bob.ctx, "inbox", { mark_seen: true });
+    item = await itemFor(mesh, t.bob.ctx, t.threadId);
+    expect(item).toBeDefined();
+    expect(item.reasons).toEqual(["payment_draft_for_me"]);
+    expect(item).toMatchObject(PEER_NULL);
 
     // Bob responds and marks seen: nothing left for Bob.
     await call(mesh, t.bob.ctx, "respond_payment_draft", { thread_id: t.threadId, draft_id: d.body.draft.draft_id, decision: "accept" });
