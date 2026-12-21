@@ -903,6 +903,9 @@ export class Mesh {
         await this.rememberMutuals(self, ids);
         return { mutualCount: ids.size, agents: [] as Agent[], callerUnverified: true, rememberedUntil };
       }
+      // Strict mode never treats this list as mutual proof, but still remembers it so that
+      // re-sending the same list is free (chargeMutuals dedup only).
+      await this.rememberMutuals(self, ids);
       return { mutualCount: 0, agents: [] as Agent[], callerUnverified: true, rememberedUntil };
     }
     if (this.cfg.strictMutuals) {
@@ -940,6 +943,10 @@ export class Mesh {
         if (res.status === "mutual") verified.push(candidates[i]!);
         else if (res.status === "fallback") anyFallback = true;
       }
+      // Remember the caller's candidate list ONLY for charge deduplication. In strict mode the
+      // remembered set is never read as mutual proof: propose() ignores it and the agents returned
+      // above come solely from server-verified X mutual checks.
+      await this.rememberMutuals(self, ids);
       const tokenStatus = this.xauth.getTokenStatus(self);
       const needsNotice = tokenStatus.status !== "active" || anyFallback;
       return {

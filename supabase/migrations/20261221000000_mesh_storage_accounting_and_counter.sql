@@ -104,7 +104,7 @@ revoke all on function public.mesh_update_thread_bytes() from public, anon, auth
 
 drop trigger if exists mesh_threads_update_bytes on public.mesh_threads;
 create trigger mesh_threads_update_bytes
-  after update of byte_size on public.mesh_threads
+  after update of goal, participants, scope, handoff on public.mesh_threads
   for each row execute function public.mesh_update_thread_bytes();
 
 -- Thread AFTER DELETE: subtract exact old.byte_size that was originally charged.

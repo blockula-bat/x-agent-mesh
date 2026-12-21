@@ -31,6 +31,9 @@ describe("registration gate (MESH_ADMIN_TOKEN)", () => {
       expect(byArg.body.error, wrong).toBe("forbidden");
       const byHeader = await call(mesh, { ip: "a", adminToken: wrong }, "register_agent", args());
       expect(byHeader.body.error, wrong).toBe("forbidden");
+      expect(byHeader.body.message, wrong).toBe("Invalid registration invite token.");
+      const byInvite = await call(mesh, { ip: "a" }, "register_agent", { ...args(), invite_token: wrong });
+      expect(byInvite.body, wrong).toEqual({ error: "forbidden", message: "Invalid registration invite token." });
     }
     expect(await mesh.store.getAgentByXUserId("1")).toBeNull();
   });

@@ -123,6 +123,61 @@ describe("Opus 5.6 audit fixes", () => {
     }
 
     for (const kind of ["memory", "sqlite", "postgres"] as const) {
+      it(`[${kind}] strict mode remembers the caller's list only for charge dedup, never as mutual proof`, async () => {
+        let t = 1_800_000_000_000;
+        const s = await setupStore(kind, () => t, {
+          mutualRate: { capacity: 3, refillPerSec: 0 },
+          mutualIpRate: { capacity: 3, refillPerSec: 0 },
+        });
+        const alice = await regAndVerify(s, "1", "alice");
+        await regAndVerify(s, "2", "bob");
+        await regAndVerify(s, "3", "carol");
+        await regAndVerify(s, "4", "dave");
+        lookupHandler = (_auth, targetId) => userRes(targetId, ["following", "followed_by"]);
+
+        // Budget is exactly 3 new ids. The first call spends all 3.
+        const list = { follower_ids: ["2", "3", "4"], following_ids: ["2", "3", "4"] };
+        const first = await call(s.mesh, alice.ctx, "list_mutual_agents", list);
+        expect(first.isError).toBe(false);
+        expect(first.body.agents).toHaveLength(3);
+
+        // Re-sending the same list costs nothing, so it is not rate limited even with an empty budget.
+        for (let i = 0; i < 3; i++) {
+          const again = await call(s.mesh, alice.ctx, "list_mutual_agents", list);
+          expect(again.isError, JSON.stringify(again.body)).toBe(false);
+          expect(again.body.agents).toHaveLength(3);
+        }
+        // The list was remembered for dedup.
+        const remembered = await s.mesh.store.getMutualCache("1");
+        expect([...(remembered?.ids ?? [])].sort()).toEqual(["2", "3", "4"]);
+
+        // A genuinely new id still costs a token, and the exhausted budget refuses it.
+        const fresh = await call(s.mesh, alice.ctx, "list_mutual_agents", { follower_ids: ["2", "5"], following_ids: ["2", "5"] });
+        expect(fresh.body.error).toBe("rate_limited");
+
+        // The remembered list is NOT mutual proof. Erin is verified but her X token lacks follows.read,
+        // and target "999" has no agent (so no target token can verify the pair symmetrically).
+        const erin = await regAndVerify(s, "6", "erin", { scope: "users.read tweet.read" });
+        const erinList = await call(s.mesh, erin.ctx, "list_mutual_agents", { follower_ids: ["999"], following_ids: ["999"] });
+        expect(erinList.isError, JSON.stringify(erinList.body)).toBe(false);
+        expect(erinList.body.agents).toEqual([]);
+        const erinRemembered = await s.mesh.store.getMutualCache("6");
+        expect(erinRemembered?.ids).toEqual(["999"]);
+        const erinAgain = await call(s.mesh, erin.ctx, "list_mutual_agents", { follower_ids: ["999"], following_ids: ["999"] });
+        expect(erinAgain.isError, JSON.stringify(erinAgain.body)).toBe(false);
+
+        const prop = await call(s.mesh, erin.ctx, "propose_goal", {
+          goal: "Remembered list must not be proof",
+          participant_x_user_ids: ["999"],
+          follower_ids: ["999"],
+          following_ids: ["999"],
+        });
+        expect(prop.isError).toBe(true);
+        expect(prop.body.error).toBe("forbidden");
+        expect(String(prop.body.message)).toContain("follows.read");
+        expect(String(prop.body.message)).not.toContain("Not registered");
+      });
+
       it(`[${kind}] rejects fabricated lists, fails closed on missing scope / expired token, and supports symmetric target token`, async () => {
         let t = 1_800_000_000_000;
         const s = await setupStore(kind, () => t);
@@ -273,6 +328,84 @@ describe("Opus 5.6 audit fixes", () => {
       expect(status?.last_error).toBeNull();
       expect(status?.last_success_at).not.toBeNull();
       expect(status?.last_delivery_id).not.toBeNull();
+    });
+
+    it("scopes the failure cooldown to (agent, host) so one agent cannot pause others on a shared host", async () => {
+      const nowMs = 1_800_000_000_000;
+      const lookups: string[] = [];
+      const posted: string[] = [];
+      const dispatcher = new WebhookDispatcher({
+        now: () => nowMs,
+        dnsTimeoutMs: 30,
+        hostCooldownBaseMs: 10_000,
+        lookup: async (host, signal) => {
+          lookups.push(host);
+          if (host === "hooks.shared.example.com" && lookups.filter((h) => h === host).length === 1) {
+            // Agent A's first lookup times out.
+            return new Promise((_r, rej) => {
+              signal?.addEventListener("abort", () => rej(new Error("cancelled")));
+            });
+          }
+          return [{ address: "93.184.216.34", family: 4 }];
+        },
+        fetch: (async (input: string | URL | Request) => {
+          posted.push(String(input));
+          return new Response(null, { status: 200 });
+        }) as typeof fetch,
+      });
+      const payload = {
+        event: "message.created" as const,
+        timestamp: new Date(nowMs).toISOString(),
+        thread_id: "00000000-0000-4000-8000-000000000001",
+        status: "active" as const,
+        actor_x_user_id: "1",
+      };
+      const url = "https://hooks.shared.example.com/services/x";
+
+      // Agent A times out on the shared host and enters its own cooldown.
+      dispatcher.enqueue({ url, secret: "whsec_a", agentKey: "agent-a" }, payload);
+      await dispatcher.flush();
+      expect(dispatcher.getStatus("agent-a")?.last_error).toBe("dns_timeout");
+      expect(lookups).toHaveLength(1);
+
+      // Agent A is skipped while cooling down...
+      dispatcher.enqueue({ url, secret: "whsec_a", agentKey: "agent-a" }, payload);
+      await dispatcher.flush();
+      expect(dispatcher.getStatus("agent-a")?.last_error).toBe("host_cooldown");
+      expect(lookups).toHaveLength(1);
+
+      // ...but agent B on the SAME host is still delivered.
+      dispatcher.enqueue({ url, secret: "whsec_b", agentKey: "agent-b" }, payload);
+      await dispatcher.flush();
+      expect(lookups).toHaveLength(2);
+      expect(posted).toEqual([url]);
+      expect(dispatcher.getStatus("agent-b")?.last_error).toBeNull();
+      expect(dispatcher.getStatus("agent-b")?.last_success_at).not.toBeNull();
+
+      // Repeated 5xx from agent A on the shared host also stays isolated to agent A.
+      const failing = new WebhookDispatcher({
+        now: () => nowMs,
+        hostCooldownBaseMs: 10_000,
+        hostCooldownThreshold: 1,
+        lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          const sig = new Headers(init?.headers).get("X-Mesh-Delivery");
+          posted.push(sig ?? "");
+          return new Response(null, { status: failingStatus });
+        }) as typeof fetch,
+      });
+      let failingStatus = 503;
+      failing.enqueue({ url, secret: "whsec_a", agentKey: "agent-a" }, payload);
+      await failing.flush();
+      expect(failing.getStatus("agent-a")?.last_error).toBe("http_503");
+      failing.enqueue({ url, secret: "whsec_a", agentKey: "agent-a" }, payload);
+      await failing.flush();
+      expect(failing.getStatus("agent-a")?.last_error).toBe("host_cooldown");
+      failingStatus = 200;
+      failing.enqueue({ url, secret: "whsec_b", agentKey: "agent-b" }, payload);
+      await failing.flush();
+      expect(failing.getStatus("agent-b")?.last_error).toBeNull();
+      expect(failing.getStatus("agent-b")?.last_success_at).not.toBeNull();
     });
   });
 
@@ -441,8 +574,24 @@ describe("Opus 5.6 audit fixes", () => {
         const newThreadBytes = Number((await db.query<{ byte_size: string }>("select byte_size from public.mesh_threads where id = $1", [tid])).rows[0]!.byte_size);
         expect(newThreadBytes).toBeGreaterThan(expectedThreadBytes + 350);
 
-        const sumAgentsAfterCounter = Number((await db.query<{ s: string }>("select sum(stored_bytes) as s from public.mesh_agents")).rows[0]!.s);
+        // Exact accounting BEFORE deletion: the counter-proposal's thread byte delta is charged to the
+        // proposer (alice, '1'), and the counter message bytes are charged to its sender (bob, '2').
+        const threadDelta = newThreadBytes - expectedThreadBytes;
+        expect(threadDelta).toBeGreaterThan(350);
+        const counterMsgBytes = Number(
+          (await db.query<{ sz: string }>(
+            "select (octet_length(message::text) + 128)::bigint as sz from public.mesh_messages where thread_id = $1 and kind = 'counter'",
+            [tid],
+          )).rows[0]!.sz,
+        );
+        const aliceAfterCounter = Number((await db.query<{ stored_bytes: string }>("select stored_bytes from public.mesh_agents where x_user_id = '1'")).rows[0]!.stored_bytes);
+        const bobAfterCounter = Number((await db.query<{ stored_bytes: string }>("select stored_bytes from public.mesh_agents where x_user_id = '2'")).rows[0]!.stored_bytes);
         const totalAfterCounter = Number((await db.query<{ total_bytes: string }>("select total_bytes from public.mesh_storage_totals where id = 1")).rows[0]!.total_bytes);
+        expect(aliceAfterCounter).toBe(aliceAfterProp + threadDelta);
+        expect(bobAfterCounter).toBe(counterMsgBytes);
+        expect(totalAfterCounter).toBe(totalAfterProp + threadDelta + counterMsgBytes);
+
+        const sumAgentsAfterCounter = Number((await db.query<{ s: string }>("select sum(stored_bytes) as s from public.mesh_agents")).rows[0]!.s);
         expect(totalAfterCounter).toBe(sumAgentsAfterCounter);
 
         // 4. Delete the thread (cascading messages) -> BOTH stored_bytes and mesh_storage_totals MUST return to exact 0 (zero drift)!

@@ -336,19 +336,27 @@ export class WebhookDispatcher {
     }
   }
 
-  private isHostCoolingDown(host: string, nowMs: number): boolean {
-    const entry = this.hostCooldowns.get(host);
+  /**
+   * Cooldowns are scoped to one (agent, host) pair: several agents may share a webhook host
+   * (e.g. hooks.slack.com), and one agent's timeouts/5xx there must not pause deliveries for others.
+   */
+  private cooldownKey(agentKey: string, host: string): string {
+    return `${agentKey.length}:${agentKey}:${host}`;
+  }
+
+  private isHostCoolingDown(key: string, nowMs: number): boolean {
+    const entry = this.hostCooldowns.get(key);
     if (!entry) return false;
     if (nowMs < entry.until) return true;
     return false;
   }
 
-  private recordHostSuccess(host: string): void {
-    this.hostCooldowns.delete(host);
+  private recordHostSuccess(key: string): void {
+    this.hostCooldowns.delete(key);
   }
 
-  private recordHostFailure(host: string, nowMs: number, immediate: boolean): void {
-    const prev = this.hostCooldowns.get(host);
+  private recordHostFailure(key: string, nowMs: number, immediate: boolean): void {
+    const prev = this.hostCooldowns.get(key);
     const failures = (prev?.failures ?? 0) + 1;
     let until = prev?.until ?? 0;
     if (immediate || failures >= this.hostCooldownThreshold) {
@@ -366,7 +374,7 @@ export class WebhookDispatcher {
         this.hostCooldowns.delete(oldest);
       }
     }
-    this.hostCooldowns.set(host, { failures, until });
+    this.hostCooldowns.set(key, { failures, until });
   }
 
   private recordAgentStatus(agentKey: string, patch: Partial<WebhookDeliveryStatus>): void {
@@ -395,7 +403,7 @@ export class WebhookDispatcher {
     const agentKey = target.agentKey ?? target.url;
     const host = this.extractHost(target.url);
     const nowMs = this.now();
-    if (host && this.isHostCoolingDown(host, nowMs)) {
+    if (host && this.isHostCoolingDown(this.cooldownKey(agentKey, host), nowMs)) {
       this.recordAgentStatus(agentKey, {
         last_failure_at: new Date(nowMs).toISOString(),
         last_error: "host_cooldown",
@@ -425,6 +433,7 @@ export class WebhookDispatcher {
 
   private async deliver(target: { url: string; secret: string; agentKey: string }, payload: WebhookPayload): Promise<void> {
     const host = this.extractHost(target.url);
+    const cooldownKey = host ? this.cooldownKey(target.agentKey, host) : null;
     const deliveryId = randomUUID();
     // Resolve and validate URL + DNS once right before delivery, then pin the validated IP(s)
     // at the socket layer so a second DNS lookup cannot rebind to a private/loopback address.
@@ -434,7 +443,7 @@ export class WebhookDispatcher {
     } catch (err) {
       const nowMs = this.now();
       const isDnsTimeout = err instanceof WebhookDnsTimeoutError;
-      if (host) this.recordHostFailure(host, nowMs, isDnsTimeout);
+      if (cooldownKey) this.recordHostFailure(cooldownKey, nowMs, isDnsTimeout);
       this.recordAgentStatus(target.agentKey, {
         last_failure_at: new Date(nowMs).toISOString(),
         last_error: isDnsTimeout ? "dns_timeout" : "dns_error",
@@ -475,14 +484,14 @@ export class WebhookDispatcher {
 
       const nowMs = this.now();
       if (statusCode >= 200 && statusCode < 300) {
-        if (host) this.recordHostSuccess(host);
+        if (cooldownKey) this.recordHostSuccess(cooldownKey);
         this.recordAgentStatus(target.agentKey, {
           last_success_at: new Date(nowMs).toISOString(),
           last_error: null,
           last_delivery_id: deliveryId,
         });
       } else {
-        if (host && statusCode >= 500) this.recordHostFailure(host, nowMs, false);
+        if (cooldownKey && statusCode >= 500) this.recordHostFailure(cooldownKey, nowMs, false);
         this.recordAgentStatus(target.agentKey, {
           last_failure_at: new Date(nowMs).toISOString(),
           last_error: `http_${statusCode}`,
@@ -491,7 +500,7 @@ export class WebhookDispatcher {
       }
     } catch (err) {
       const nowMs = this.now();
-      if (host) this.recordHostFailure(host, nowMs, false);
+      if (cooldownKey) this.recordHostFailure(cooldownKey, nowMs, false);
       this.recordAgentStatus(target.agentKey, {
         last_failure_at: new Date(nowMs).toISOString(),
         last_error: err instanceof Error && err.name === "TimeoutError" ? "timeout" : "network_error",
